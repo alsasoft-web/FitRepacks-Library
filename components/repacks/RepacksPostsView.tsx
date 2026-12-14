@@ -7,6 +7,7 @@ import React, {
   useCallback,
   useRef,
 } from "react";
+import { createPortal } from "react-dom";
 import {
   Stack,
   Group,
@@ -71,7 +72,9 @@ import {
   Square,
   Search,
   X,
+  ExternalLink,
 } from "lucide-react";
+import { CLOSE_CONTEXT_MENUS_EVENT } from "../CustomContextMenu";
 import { Carousel } from "@mantine/carousel";
 import { RepackPost } from "../../lib/repackTypes";
 import { IgdbGameMetadata } from "../../lib/types";
@@ -79,7 +82,6 @@ import {
   fetchTopIgdbGames,
   fetchUpcomingAnticipatedIgdbGames,
 } from "../../lib/igdb";
-import { getRecompCatalogPosts } from "../../lib/recompCatalog";
 import {
   startSteamRipScrape,
   stopSteamRipScrape,
@@ -360,11 +362,11 @@ const RepackCardCarousel: React.FC<{
     const videoItems: Array<{ type: "video" | "image"; url: string; embedUrl?: string; label: string; isGif?: boolean }> = [];
     (post.videos || []).forEach((vid, i) => {
       if (!vid) {return;}
-      const ytEmbed = getYoutubeEmbedUrl(vid);
+      // Never show YouTube videos in the card carousel; only direct FitGirl/HTML5 videos
+      if (getYoutubeEmbedUrl(vid)) {return;}
       videoItems.push({
         type: "video",
         url: vid,
-        embedUrl: ytEmbed || undefined,
         label: `Trailer #${i + 1}`,
       });
     });
@@ -694,6 +696,62 @@ const RepackGridCard: React.FC<{
   const computedColorScheme = useComputedColorScheme("dark", { getInitialValueInEffect: true });
   const isDark = computedColorScheme === "dark";
 
+  const [contextMenuPos, setContextMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const [isFav, setIsFav] = useState(false);
+  const [isInst, setIsInst] = useState(false);
+  const [isWish, setIsWish] = useState(false);
+  const [isComp, setIsComp] = useState(false);
+
+  const syncContextState = useCallback(() => {
+    setIsFav(isFavoriteRepackInStorage(post.id, post));
+    setIsInst(isInstalledRepackInStorage(post.id, post));
+    setIsWish(isWishlistedInStorage(post.id, post));
+    setIsComp(isCompletedRepackInStorage(post.id, post));
+  }, [post]);
+
+  useEffect(() => {
+    syncContextState();
+    window.addEventListener("fitrepacks-games-updated", syncContextState);
+    const handleCloseAll = () => setContextMenuPos(null);
+    window.addEventListener(CLOSE_CONTEXT_MENUS_EVENT, handleCloseAll);
+    return () => {
+      window.removeEventListener("fitrepacks-games-updated", syncContextState);
+      window.removeEventListener(CLOSE_CONTEXT_MENUS_EVENT, handleCloseAll);
+    };
+  }, [syncContextState]);
+
+  const handleContextStatusChange = async (
+    status: "installed" | "wishlist" | "completed" | "none",
+  ) => {
+    let targetStatus = status;
+    if (status === "installed" && isInst) {targetStatus = "none";}
+    else if (status === "wishlist" && isWish) {targetStatus = "none";}
+    else if (status === "completed" && isComp) {targetStatus = "none";}
+
+    let chosenExePath: string | undefined;
+    if (targetStatus === "installed") {
+      const picked = await promptForGameExePath(post.title);
+      if (picked) {chosenExePath = picked;}
+    }
+
+    setRepackStatus(post.id, post, targetStatus, chosenExePath);
+    syncContextState();
+  };
+
+  const handleOpenSourcePost = async () => {
+    if (!post.url) {return;}
+    try {
+      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+        const { openUrl } = await import("@tauri-apps/plugin-opener");
+        await openUrl(post.url);
+        return;
+      }
+      window.open(post.url, "_blank", "noopener,noreferrer");
+    } catch {
+      window.open(post.url, "_blank", "noopener,noreferrer");
+    }
+  };
+
   const isUnread = !post.isRead;
   const isHyperVisor = Boolean(post.isHypervisor);
   const magnetUrl = getMagnetLink(post);
@@ -701,11 +759,19 @@ const RepackGridCard: React.FC<{
   return (
     <Card
       ref={cardRef}
+      data-game-card-context="true"
       p="0"
       radius="lg"
       bg="var(--mantine-color-default)"
       className={`repack-card ${isUnread ? "unread-border" : "read-card"}`}
       onClick={() => setSelectedPost(post)}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        syncContextState();
+        window.dispatchEvent(new Event(CLOSE_CONTEXT_MENUS_EVENT));
+        setContextMenuPos({ x: e.clientX, y: e.clientY });
+      }}
       style={{
         cursor: "pointer",
         overflow: "hidden",
@@ -827,13 +893,13 @@ const RepackGridCard: React.FC<{
 
           {/* Action Bar */}
           <Group
-            justify={post.source !== "recomp" && post.source !== "steamrip" ? "space-between" : "flex-end"}
+            justify={post.source !== "steamrip" ? "space-between" : "flex-end"}
             align="center"
             pt={6}
             mt={4}
             style={{ borderTop: "1px solid var(--mantine-color-default-border)" }}
           >
-            {post.source !== "recomp" && post.source !== "steamrip" && (
+            {post.source !== "steamrip" && (
               <Tooltip label="Download Torrent Magnet (In-App)">
                 <Button
                   variant="filled"
@@ -905,11 +971,176 @@ const RepackGridCard: React.FC<{
           />
         </Box>
       </Group>
+
+      {typeof document !== "undefined" &&
+        createPortal(
+          <Menu
+            opened={Boolean(contextMenuPos)}
+            onChange={(opened) => {
+              if (!opened) {setContextMenuPos(null);}
+            }}
+            withinPortal
+            position="bottom-start"
+            shadow="md"
+            width={220}
+          >
+            <Menu.Target>
+              <Box
+                style={{
+                  position: "fixed",
+                  top: contextMenuPos?.y ?? -9999,
+                  left: contextMenuPos?.x ?? -9999,
+                  width: 1,
+                  height: 1,
+                  pointerEvents: "none",
+                }}
+              />
+            </Menu.Target>
+
+            <Menu.Dropdown onClick={(e) => e.stopPropagation()}>
+              <Menu.Label>{cleanGameTitle(post.title)}</Menu.Label>
+              <Menu.Item
+                leftSection={<Eye size={14} />}
+                onClick={() => {
+                  setContextMenuPos(null);
+                  setSelectedPost(post);
+                }}
+              >
+                View Details
+              </Menu.Item>
+              {post.source !== "steamrip" &&
+                onOpenTorrentDownload && (
+                  <Menu.Item
+                    leftSection={<Magnet size={14} color="#38bdf8" />}
+                    onClick={() => {
+                      setContextMenuPos(null);
+                      onOpenTorrentDownload(
+                        magnetUrl || post.url,
+                        post.title,
+                        post.coverUrl,
+                        post.repackSize,
+                      );
+                    }}
+                  >
+                    Torrent Magnet
+                  </Menu.Item>
+                )}
+              {post.url && (
+                <Menu.Item
+                  leftSection={<ExternalLink size={14} />}
+                  onClick={() => {
+                    setContextMenuPos(null);
+                    handleOpenSourcePost();
+                  }}
+                >
+                  Open Source Page
+                </Menu.Item>
+              )}
+
+              <Menu.Divider />
+
+              <Menu.Item
+                leftSection={
+                  <Star
+                    size={14}
+                    color="#fcc419"
+                    fill={isFav ? "#fcc419" : "none"}
+                  />
+                }
+                onClick={() => {
+                  setContextMenuPos(null);
+                  const next = toggleFavoriteRepack(post.id, post);
+                  setIsFav(next);
+                }}
+              >
+                {isFav ? "Remove from Favorites" : "Add to Favorites"}
+              </Menu.Item>
+
+              <Menu.Item
+                leftSection={
+                  post.isRead ? (
+                    <CheckCircle2 size={14} color="#38d9a9" />
+                  ) : (
+                    <Circle size={14} color="#3b82f6" />
+                  )
+                }
+                onClick={() => {
+                  setContextMenuPos(null);
+                  handleToggleRead(post.id, post.date);
+                }}
+              >
+                {post.isRead ? "Mark Unread" : "Mark Read"}
+              </Menu.Item>
+
+              <Menu.Sub openDelay={100} closeDelay={150}>
+                <Menu.Sub.Target>
+                  <Menu.Sub.Item leftSection={<HardDrive size={14} />}>
+                    Move to Category
+                  </Menu.Sub.Item>
+                </Menu.Sub.Target>
+                <Menu.Sub.Dropdown>
+                  <Menu.Item
+                    leftSection={<HardDrive size={14} color="#3b82f6" />}
+                    rightSection={
+                      isInst ? <Check size={13} color="#3b82f6" /> : undefined
+                    }
+                    onClick={() => {
+                      setContextMenuPos(null);
+                      handleContextStatusChange("installed");
+                    }}
+                  >
+                    Installed
+                  </Menu.Item>
+                  <Menu.Item
+                    leftSection={<Bookmark size={14} color="#f97316" />}
+                    rightSection={
+                      isWish ? <Check size={13} color="#f97316" /> : undefined
+                    }
+                    onClick={() => {
+                      setContextMenuPos(null);
+                      handleContextStatusChange("wishlist");
+                    }}
+                  >
+                    Wishlist
+                  </Menu.Item>
+                  <Menu.Item
+                    leftSection={<CheckCircle2 size={14} color="#10b981" />}
+                    rightSection={
+                      isComp ? <Check size={13} color="#10b981" /> : undefined
+                    }
+                    onClick={() => {
+                      setContextMenuPos(null);
+                      handleContextStatusChange("completed");
+                    }}
+                  >
+                    Completed
+                  </Menu.Item>
+                  {(isInst || isWish || isComp) && (
+                    <>
+                      <Menu.Divider />
+                      <Menu.Item
+                        leftSection={<RotateCcw size={14} />}
+                        color="dimmed"
+                        onClick={() => {
+                          setContextMenuPos(null);
+                          handleContextStatusChange("none");
+                        }}
+                      >
+                        Clear Status
+                      </Menu.Item>
+                    </>
+                  )}
+                </Menu.Sub.Dropdown>
+              </Menu.Sub>
+            </Menu.Dropdown>
+          </Menu>,
+          document.body,
+        )}
     </Card>
   );
 });
 
-type CatalogDataSource = "all" | "fitgirl" | "steamrip" | "recomp";
+type CatalogDataSource = "all" | "fitgirl" | "steamrip";
 
 interface RepacksPostsViewProps {
   activeGameTitle?: string;
@@ -1016,6 +1247,25 @@ export const RepacksPostsView: React.FC<RepacksPostsViewProps> = ({
     }
     return false;
   });
+  const [hideFitGirlDuplicates, setHideFitGirlDuplicates] = useState<boolean>(() => {
+    if (typeof window !== "undefined") {
+      try {
+        return localStorage.getItem("fitrepacks_hide_steamrip_fg_dupes") === "true";
+      } catch (_) {}
+    }
+    return false;
+  });
+
+  const handleToggleHideFitGirlDuplicates = useCallback(() => {
+    setHideFitGirlDuplicates((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("fitrepacks_hide_steamrip_fg_dupes", String(next));
+      } catch (_) {}
+      return next;
+    });
+    setCurrentPage(1);
+  }, []);
   const [firstTimeModalOpened, setFirstTimeModalOpened] = useState(false);
   const hasCheckedFirstTime = useRef(false);
 
@@ -1174,9 +1424,9 @@ export const RepacksPostsView: React.FC<RepacksPostsViewProps> = ({
         );
       }
 
-      // Enrich with matching FitGirl / SteamRIP / Recomp download mirrors if available
+      // Enrich with matching FitGirl / SteamRIP download mirrors if available
       try {
-        const [fgRes, srRes, rcRes] = await Promise.all([
+        const [fgRes, srRes] = await Promise.all([
           loadRepacksPaginated({
             page: 1,
             perPage: 3,
@@ -1189,14 +1439,8 @@ export const RepacksPostsView: React.FC<RepacksPostsViewProps> = ({
             searchQuery: ig.name,
             dataSource: "steamrip",
           }),
-          loadRepacksPaginated({
-            page: 1,
-            perPage: 3,
-            searchQuery: ig.name,
-            dataSource: "recomp",
-          }),
         ]);
-        const candidates = [...fgRes.items, ...srRes.items, ...rcRes.items];
+        const candidates = [...fgRes.items, ...srRes.items];
         const match = candidates.find(
           (item) => item.mirrorGroups && item.mirrorGroups.length > 0,
         );
@@ -1244,6 +1488,7 @@ export const RepacksPostsView: React.FC<RepacksPostsViewProps> = ({
             selectedCategories,
             readFilter,
             dataSource: "steamrip",
+            hideFitGirlDuplicates,
           }),
         ]);
 
@@ -1270,6 +1515,7 @@ export const RepacksPostsView: React.FC<RepacksPostsViewProps> = ({
         selectedCategories,
         readFilter,
         dataSource,
+        hideFitGirlDuplicates,
       });
       if (res.error && res.items.length === 0) {
         setLoadError(res.error);
@@ -1283,7 +1529,7 @@ export const RepacksPostsView: React.FC<RepacksPostsViewProps> = ({
     } finally {
       setIsLoading(false);
     }
-  }, [currentPage, itemsPerPage, debouncedSearchQuery, sortBy, popularFilter, selectedCategories, readFilter, dataSource]);
+  }, [currentPage, itemsPerPage, debouncedSearchQuery, sortBy, popularFilter, selectedCategories, readFilter, dataSource, hideFitGirlDuplicates]);
 
   const [isRefreshing, setIsRefreshing] = useState(false);
 
@@ -1300,8 +1546,6 @@ export const RepacksPostsView: React.FC<RepacksPostsViewProps> = ({
             body: `Discovered and added ${newCount} new game repack${newCount > 1 ? "s" : ""}!`,
           }).catch(() => {});
         }
-      } else if (dataSource === "recomp") {
-        await getRecompCatalogPosts(true);
       }
 
       await fetchRepacks();
@@ -1414,7 +1658,7 @@ export const RepacksPostsView: React.FC<RepacksPostsViewProps> = ({
     const postDate = date || targetPost?.date;
     const postSource = (
       targetPost?.source || (dataSource === "all" ? "fitgirl" : dataSource)
-    ) as "fitgirl" | "steamrip" | "recomp";
+    ) as "fitgirl" | "steamrip";
     const newIsRead = togglePostReadState(id, postDate, postSource);
     setPosts((prev) => prev.map((p) => (p.id === id ? { ...p, isRead: newIsRead } : p)));
     if (selectedPost && selectedPost.id === id) {
@@ -1432,7 +1676,6 @@ export const RepacksPostsView: React.FC<RepacksPostsViewProps> = ({
         await Promise.all([
           markAllRepacksAsRead("fitgirl"),
           markAllRepacksAsRead("steamrip"),
-          markAllRepacksAsRead("recomp"),
         ]);
       } else {
         await markAllRepacksAsRead(dataSource);
@@ -1483,7 +1726,7 @@ export const RepacksPostsView: React.FC<RepacksPostsViewProps> = ({
 
           <Text size="sm" c="dimmed" mt="xs" style={{ maxWidth: 460, margin: "8px auto 0" }}>
             Connect to the internet to browse, search, and download releases from{" "}
-            {dataSource === "recomp" ? "Recomp" : dataSource === "steamrip" ? "SteamRIP" : "FitGirl"}.
+            {dataSource === "steamrip" ? "SteamRIP" : "FitGirl"}.
           </Text>
 
           <Group justify="center" mt="xl" gap="md">
@@ -1528,11 +1771,9 @@ export const RepacksPostsView: React.FC<RepacksPostsViewProps> = ({
             placeholder={
               dataSource === "all"
                 ? "Search all sources..."
-                : dataSource === "recomp"
-                  ? "Search Recomp catalog..."
-                  : dataSource === "steamrip"
-                    ? "Search SteamRIP games..."
-                    : "Search FitGirl repacks..."
+                : dataSource === "steamrip"
+                  ? "Search SteamRIP games..."
+                  : "Search FitGirl repacks..."
             }
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.currentTarget.value)}
@@ -1577,11 +1818,9 @@ export const RepacksPostsView: React.FC<RepacksPostsViewProps> = ({
                 color={
                   dataSource === "all"
                     ? "teal"
-                    : dataSource === "recomp"
-                      ? "violet"
-                      : dataSource === "steamrip"
-                        ? "cyan"
-                        : "blue"
+                    : dataSource === "steamrip"
+                      ? "cyan"
+                      : "blue"
                 }
                 bg="var(--mantine-color-body)"
                 data={[
@@ -1609,15 +1848,6 @@ export const RepacksPostsView: React.FC<RepacksPostsViewProps> = ({
                       <Group gap={4} wrap="nowrap" justify="center">
                         <Flame size={12} />
                         <span>SteamRIP</span>
-                      </Group>
-                    ),
-                  },
-                  {
-                    value: "recomp",
-                    label: (
-                      <Group gap={4} wrap="nowrap" justify="center">
-                        <Sparkles size={12} />
-                        <span>Recomp</span>
                       </Group>
                     ),
                   },
@@ -2233,9 +2463,7 @@ export const RepacksPostsView: React.FC<RepacksPostsViewProps> = ({
             ? "Latest Posts (Combined)"
             : dataSource === "fitgirl"
               ? "FitGirl Repacks"
-              : dataSource === "steamrip"
-                ? "SteamRIP Releases"
-                : "Recomp Catalog"}
+              : "SteamRIP Releases"}
         </Title>
         <Group gap={6} wrap="wrap">
           {(
@@ -2243,7 +2471,6 @@ export const RepacksPostsView: React.FC<RepacksPostsViewProps> = ({
               { id: "all", label: "All Combined", color: "teal" },
               { id: "fitgirl", label: "FitGirl", color: "blue" },
               { id: "steamrip", label: "SteamRIP", color: "cyan" },
-              { id: "recomp", label: "Recomp", color: "violet" },
             ] as const
           ).map((src) => (
             <Button
@@ -2257,6 +2484,20 @@ export const RepacksPostsView: React.FC<RepacksPostsViewProps> = ({
               {src.label}
             </Button>
           ))}
+          {(dataSource === "all" || dataSource === "steamrip") && (
+            <Tooltip label="Hide SteamRIP games that already exist in FitGirl">
+              <Button
+                size="xs"
+                radius="xl"
+                variant={hideFitGirlDuplicates ? "filled" : "light"}
+                color={hideFitGirlDuplicates ? "orange" : "gray"}
+                leftSection={<Filter size={12} />}
+                onClick={handleToggleHideFitGirlDuplicates}
+              >
+                {hideFitGirlDuplicates ? "FitGirl Dupes Hidden" : "Hide FitGirl Dupes"}
+              </Button>
+            </Tooltip>
+          )}
         </Group>
       </Group>
 
@@ -2265,7 +2506,7 @@ export const RepacksPostsView: React.FC<RepacksPostsViewProps> = ({
         <Stack gap="md">
           <Center p="xs">
             <Badge size="md" color="blue" variant="light" leftSection={<Loader size={13} color="blue" />} radius="xl">
-              Loading {dataSource === "recomp" ? "Recomp" : dataSource === "steamrip" ? "SteamRIP" : "FitGirl"} {dataSource === "recomp" ? "catalog" : "repacks"}...
+              Loading {dataSource === "steamrip" ? "SteamRIP" : "FitGirl"} repacks...
             </Badge>
           </Center>
 
@@ -2417,7 +2658,7 @@ export const RepacksPostsView: React.FC<RepacksPostsViewProps> = ({
                       </Group>
 
                       <Group gap="xs" wrap="nowrap">
-                        {post.source !== "recomp" && post.source !== "steamrip" && (
+                        {post.source !== "steamrip" && (
                           <Tooltip label="Download Torrent">
                             <ActionIcon
                               variant="filled"

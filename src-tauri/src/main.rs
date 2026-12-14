@@ -303,6 +303,11 @@ fn set_game_running_track(gid: &str, active_exe: &str, candidate_exes: Vec<Strin
             });
         } else {
             map.remove(gid);
+            if let Ok(mut hint_lock) = LAST_OVERLAY_HINT_GAME.lock() {
+                if hint_lock.as_deref() == Some(gid) {
+                    *hint_lock = None;
+                }
+            }
         }
     }
 }
@@ -358,6 +363,179 @@ fn is_game_running(game_id: String, exe_path: Option<String>) -> bool {
     }
 
     false
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+struct DetectGameInput {
+    id: String,
+    exe_path: String,
+}
+
+#[command]
+fn detect_running_library_games(
+    app_handle: tauri::AppHandle,
+    games: Vec<DetectGameInput>,
+) -> Option<String> {
+    if games.is_empty() {
+        return None;
+    }
+
+    // 1. If already tracked in RUNNING_GAMES (e.g. after frontend refresh), return it immediately
+    if let Ok(lock) = RUNNING_GAMES.lock() {
+        if let Some(ref map) = *lock {
+            for g in &games {
+                if map.contains_key(&g.id) {
+                    return Some(g.id.clone());
+                }
+            }
+        }
+    }
+
+    // 2. Single-snapshot process scan for games started before the app launched
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+
+        let mut proc_map: std::collections::HashMap<String, Vec<u32>> =
+            std::collections::HashMap::new();
+
+        unsafe {
+            let snapshot = match CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+                Ok(h) if h != INVALID_HANDLE_VALUE => h,
+                _ => return None,
+            };
+
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+
+            if Process32FirstW(snapshot, &mut entry).is_ok() {
+                loop {
+                    let null_pos = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let proc_name =
+                        String::from_utf16_lossy(&entry.szExeFile[..null_pos]).to_lowercase();
+                    if !proc_name.is_empty() {
+                        proc_map
+                            .entry(proc_name)
+                            .or_default()
+                            .push(entry.th32ProcessID);
+                    }
+                    if Process32NextW(snapshot, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snapshot);
+        }
+
+        for g in games {
+            let trimmed = g.exe_path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            let main_exe = Path::new(trimmed)
+                .file_name()
+                .and_then(|f| f.to_str())
+                .unwrap_or(trimmed)
+                .to_lowercase();
+
+            let candidates = find_candidate_game_exes(trimmed);
+            let mut matched_pids: Vec<u32> = Vec::new();
+
+            if let Some(pids) = proc_map.get(&main_exe) {
+                matched_pids.extend(pids.iter().copied());
+            }
+            for cand in &candidates {
+                let cand_name = Path::new(cand)
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .unwrap_or(cand)
+                    .to_lowercase();
+                if let Some(pids) = proc_map.get(&cand_name) {
+                    matched_pids.extend(pids.iter().copied());
+                }
+            }
+            matched_pids.sort_unstable();
+            matched_pids.dedup();
+
+            if !matched_pids.is_empty() {
+                let gid = g.id.clone();
+                let tracked_exe = trimmed.to_string();
+                set_game_running_track(
+                    &gid,
+                    &tracked_exe,
+                    candidates.clone(),
+                    matched_pids.clone(),
+                    true,
+                );
+
+                let app_clone = app_handle.clone();
+                let gid_clone = gid.clone();
+                let exe_clone = tracked_exe.clone();
+                let cand_clone = candidates.clone();
+                std::thread::spawn(move || {
+                    let start_time = Instant::now();
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        let mut alive = false;
+                        for &pid in &matched_pids {
+                            if is_pid_alive(pid) {
+                                alive = true;
+                                break;
+                            }
+                        }
+                        if !alive && is_process_running_by_name(&exe_clone) {
+                            alive = true;
+                        }
+                        if !alive {
+                            for c in &cand_clone {
+                                if is_process_running_by_name(c) {
+                                    alive = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !alive {
+                            break;
+                        }
+                    }
+
+                    let elapsed_secs = start_time.elapsed().as_secs();
+                    let elapsed_mins = (elapsed_secs / 60) as i64;
+                    set_game_running_track(&gid_clone, "", Vec::new(), Vec::new(), false);
+                    use tauri::Emitter;
+                    let _ = app_clone.emit(
+                        "game-process-closed",
+                        serde_json::json!({
+                            "gameId": gid_clone,
+                            "elapsedSeconds": elapsed_secs,
+                            "elapsedMinutes": elapsed_mins.max(1)
+                        }),
+                    );
+                });
+
+                return Some(gid);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app_handle;
+    }
+
+    None
 }
 
 #[command]
@@ -1106,7 +1284,10 @@ fn kbps_to_bps(kbps: u64) -> Option<NonZeroU32> {
     if kbps == 0 {
         return None;
     }
-    NonZeroU32::new((kbps.saturating_mul(1024)).min(u32::MAX as u64) as u32)
+    // librqbit's governor rate limiter uses bps as max burst size; BitTorrent blocks are 16 KiB,
+    // so values < 16 KiB/s fail `until_n_ready(16384)` with InsufficientCapacity.
+    let effective_kbps = kbps.max(16);
+    NonZeroU32::new((effective_kbps.saturating_mul(1024)).min(u32::MAX as u64) as u32)
 }
 
 fn read_speed_limits() -> LimitsConfig {
@@ -1136,7 +1317,7 @@ async fn get_or_init_torrent_session(download_dir: &str) -> Result<Arc<Session>,
 
     let mut session_opts = SessionOptions::default();
     session_opts.ratelimits = ratelimits;
-    session_opts.disable_dht_persistence = true;
+    session_opts.disable_dht_persistence = false;
     session_opts.fastresume = true;
 
     let persistence_folder = dirs::data_local_dir()
@@ -1255,13 +1436,27 @@ async fn start_torrent_download(
         opts.only_files = Some(indices.into_iter().map(|i| i as usize).collect());
     }
 
-    let response = session
-        .add_torrent(add_torrent, Some(opts))
-        .await
-        .map_err(|e| {
+    let had_only_files = opts.only_files.is_some();
+    let response = match session.add_torrent(add_torrent, Some(opts)).await {
+        Ok(resp) => resp,
+        Err(e) if had_only_files && format!("{:?}", e).contains("out of range") => {
+            println!("[FitRepacks BitTorrent] [Add Torrent] Selective file index out of range ({:?}); retrying with all files.", e);
+            let mut fallback_opts = AddTorrentOptions::default();
+            fallback_opts.output_folder = Some(download_dir.clone());
+            fallback_opts.overwrite = true;
+            session
+                .add_torrent(AddTorrent::from_url(&magnet_url), Some(fallback_opts))
+                .await
+                .map_err(|err| {
+                    println!("[FitRepacks BitTorrent] [Add Torrent] Error adding torrent: {:?}", err);
+                    format!("Failed to add torrent: {:?}", err)
+                })?
+        },
+        Err(e) => {
             println!("[FitRepacks BitTorrent] [Add Torrent] Error adding torrent: {:?}", e);
-            format!("Failed to add torrent: {:?}", e)
-        })?;
+            return Err(format!("Failed to add torrent: {:?}", e));
+        }
+    };
 
     let info_hash = match response {
         librqbit::AddTorrentResponse::Added(_, handle) => {
@@ -1272,6 +1467,10 @@ async fn start_torrent_download(
         librqbit::AddTorrentResponse::AlreadyManaged(_, handle) => {
             let h = handle.info_hash().as_string();
             println!("[FitRepacks BitTorrent] [Add Torrent] Torrent already managed in session: hash={}", h);
+            if matches!(handle.stats().state, librqbit::TorrentStatsState::Paused) {
+                let _ = session.unpause(&handle).await;
+                println!("[FitRepacks BitTorrent] [Add Torrent] Unpaused already-managed torrent: hash={}", h);
+            }
             h
         },
         librqbit::AddTorrentResponse::ListOnly(_) => {
@@ -1449,7 +1648,7 @@ async fn get_all_torrent_stats() -> Result<AggregateBandwidthStats, String> {
                     } else {
                         format!("{}s", rem_secs)
                     }
-                } else if progress_percent >= 100.0 {
+                } else if stats.finished || progress_percent >= 100.0 {
                     "Completed".to_string()
                 } else {
                     "Connecting...".to_string()
@@ -1460,7 +1659,7 @@ async fn get_all_torrent_stats() -> Result<AggregateBandwidthStats, String> {
                     librqbit::TorrentStatsState::Paused => "paused".to_string(),
                     librqbit::TorrentStatsState::Error => "error".to_string(),
                     librqbit::TorrentStatsState::Live => {
-                        if progress_percent >= 100.0 {
+                        if stats.finished || progress_percent >= 100.0 {
                             "completed".to_string()
                         } else {
                             "downloading".to_string()
@@ -2161,6 +2360,25 @@ fn get_game_icon(game: &RecentGameItem) -> Option<tauri::image::Image<'static>> 
     None
 }
 
+static LAST_TRAY_MENU_OPEN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn tray_download_signature(d: &TrayDownloadItem) -> (String, String, String, i64, String) {
+    (
+        d.id.clone(),
+        d.title.clone(),
+        d.status.clone(),
+        d.progress.round() as i64,
+        d.speed.clone(),
+    )
+}
+
 fn build_tray_menu(
     app: &tauri::AppHandle,
     games: &[RecentGameItem],
@@ -2169,10 +2387,12 @@ fn build_tray_menu(
     use tauri::menu::IconMenuItem;
 
     let show_item = MenuItem::with_id(app, "show", "Show FitRepacks Library", true, None::<&str>)?;
+    let close_overlay_item = MenuItem::with_id(app, "close_overlay", "Close Overlay", true, None::<&str>)?;
     let quit_item = PredefinedMenuItem::quit(app, Some("Quit FitRepacks"))?;
 
     let mut items: Vec<Box<dyn tauri::menu::IsMenuItem<tauri::Wry>>> = Vec::new();
     items.push(Box::new(show_item));
+    items.push(Box::new(close_overlay_item));
     items.push(Box::new(PredefinedMenuItem::separator(app)?));
 
     // Downloads section
@@ -2259,11 +2479,16 @@ fn update_recent_games(
         Vec::new()
     };
 
-    if let Some(tray) = app.tray_by_id("main_tray") {
-        if let Ok(menu) = build_tray_menu(&app, &games, &downloads) {
-            let _ = tray.set_menu(Some(menu));
+    let app_main = app.clone();
+    let games_main = games.clone();
+    let downloads_main = downloads.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(tray) = app_main.tray_by_id("main_tray") {
+            if let Ok(menu) = build_tray_menu(&app_main, &games_main, &downloads_main) {
+                let _ = tray.set_menu(Some(menu));
+            }
         }
-    }
+    });
 
     #[cfg(target_os = "windows")]
     {
@@ -2278,9 +2503,14 @@ fn update_tray_downloads(
     app: tauri::AppHandle,
     downloads: Vec<TrayDownloadItem>,
 ) -> Result<(), String> {
-    if let Ok(mut lock) = TRAY_DOWNLOADS.lock() {
+    let changed = if let Ok(mut lock) = TRAY_DOWNLOADS.lock() {
+        let prev_sig: Vec<_> = lock.iter().map(tray_download_signature).collect();
+        let next_sig: Vec<_> = downloads.iter().map(tray_download_signature).collect();
         *lock = downloads.clone();
-    }
+        prev_sig != next_sig
+    } else {
+        true
+    };
 
     let games = if let Ok(lock) = RECENT_GAMES.lock() {
         lock.clone()
@@ -2288,30 +2518,37 @@ fn update_tray_downloads(
         Vec::new()
     };
 
-    if let Some(tray) = app.tray_by_id("main_tray") {
-        if let Ok(menu) = build_tray_menu(&app, &games, &downloads) {
-            let _ = tray.set_menu(Some(menu));
-        }
+    let menu_recently_opened =
+        now_epoch_ms().saturating_sub(LAST_TRAY_MENU_OPEN_MS.load(Ordering::Relaxed)) < 12_000;
+    let app_main = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(tray) = app_main.tray_by_id("main_tray") {
+            if changed && !menu_recently_opened {
+                if let Ok(menu) = build_tray_menu(&app_main, &games, &downloads) {
+                    let _ = tray.set_menu(Some(menu));
+                }
+            }
 
-        // Update Tray Icon Tooltip
-        if downloads.is_empty() {
-            let _ = tray.set_tooltip(Some("FitRepacks Library & Launcher"));
-        } else {
-            let active = downloads.iter().filter(|d| d.status == "downloading").count();
-            if active > 0 {
-                let total_progress: f64 = downloads.iter().map(|d| d.progress).sum::<f64>() / downloads.len() as f64;
-                let _ = tray.set_tooltip(Some(format!(
-                    "FitRepacks Library - Downloading ({} active): {:.0}%",
-                    active, total_progress
-                )));
+            // Update Tray Icon Tooltip
+            if downloads.is_empty() {
+                let _ = tray.set_tooltip(Some("FitRepacks Library & Launcher"));
             } else {
-                let _ = tray.set_tooltip(Some(format!(
-                    "FitRepacks Library - Downloads Paused ({})",
-                    downloads.len()
-                )));
+                let active = downloads.iter().filter(|d| d.status == "downloading").count();
+                if active > 0 {
+                    let total_progress: f64 = downloads.iter().map(|d| d.progress).sum::<f64>() / downloads.len() as f64;
+                    let _ = tray.set_tooltip(Some(format!(
+                        "FitRepacks Library - Downloading ({} active): {:.0}%",
+                        active, total_progress
+                    )));
+                } else {
+                    let _ = tray.set_tooltip(Some(format!(
+                        "FitRepacks Library - Downloads Paused ({})",
+                        downloads.len()
+                    )));
+                }
             }
         }
-    }
+    });
 
     Ok(())
 }
@@ -2327,6 +2564,54 @@ fn close_webview(app: tauri::AppHandle, label: String) -> Result<(), String> {
         webview.close().map_err(|e| e.to_string())?;
     } else if let Some(wv_win) = app.get_webview_window(&label) {
         wv_win.close().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[command]
+async fn open_overlay_browser_webview(
+    app: tauri::AppHandle,
+    url: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    let parsed_url: tauri::Url = url
+        .parse()
+        .map_err(|e| format!("Invalid browser URL: {}", e))?;
+
+    if let Some(existing) = app.get_webview("overlay-browser") {
+        let _ = existing.set_position(tauri::LogicalPosition::new(x, y));
+        let _ = existing.set_size(tauri::LogicalSize::new(width.max(100.0), height.max(100.0)));
+        let _ = existing.navigate(parsed_url);
+        let _ = existing.show();
+        return Ok(());
+    }
+
+    let overlay_win = app
+        .get_window("map-overlay")
+        .ok_or_else(|| "Overlay window not found".to_string())?;
+
+    let builder = tauri::webview::WebviewBuilder::new(
+        "overlay-browser",
+        tauri::WebviewUrl::External(parsed_url),
+    );
+    overlay_win
+        .add_child(
+            builder,
+            tauri::LogicalPosition::new(x, y),
+            tauri::LogicalSize::new(width.max(100.0), height.max(100.0)),
+        )
+        .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+#[command]
+fn hide_overlay_browser_webview(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(existing) = app.get_webview("overlay-browser") {
+        let _ = existing.hide();
     }
     Ok(())
 }
@@ -2404,6 +2689,8 @@ fn handle_tray_menu_event(app: &tauri::AppHandle, id_str: &str) {
         if let Some(window) = app.get_webview_window("main") {
             show_and_focus_window(&window);
         }
+    } else if id_str == "close_overlay" {
+        hide_overlay_window_cleanly(app, false);
     } else if id_str == "quit" || id_str.eq_ignore_ascii_case("quit") || id_str.contains("quit") {
         IS_QUITTING.store(true, Ordering::Relaxed);
         app.exit(0);
@@ -2442,85 +2729,383 @@ fn handle_tray_menu_event(app: &tauri::AppHandle, id_str: &str) {
     }
 }
 
-#[command]
-async fn fetch_mapgenie_games() -> Result<String, String> {
-    tokio::task::spawn_blocking(|| {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(12))
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
-            .gzip(true)
-            .brotli(true)
-            .deflate(true)
-            .build()
-            .map_err(|e| e.to_string())?;
+use base64::Engine as _;
 
-        let resp = client
-            .get("https://mapgenie.io/api/v1/games")
-            .header("Referer", "https://mapgenie.io/")
-            .header("Accept", "application/json")
-            .send()
-            .map_err(|e| e.to_string())?;
-
-        if !resp.status().is_success() {
-            return Err(format!("MapGenie API error: HTTP {}", resp.status()));
-        }
-
-        let bytes = resp.bytes().map_err(|e| e.to_string())?;
-        String::from_utf8(bytes.to_vec())
-            .or_else(|_| Ok(String::from_utf8_lossy(&bytes).to_string()))
-    })
-    .await
-    .map_err(|e| e.to_string())?
+struct PendingWvFetch {
+    chunks: Vec<Option<String>>,
+    sender: Option<tokio::sync::oneshot::Sender<Result<String, String>>>,
 }
 
-#[command]
-async fn fetch_mapgenie_map(map_id: u64) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(12))
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
-            .gzip(true)
-            .brotli(true)
-            .deflate(true)
-            .build()
-            .map_err(|e| e.to_string())?;
+static MAPGENIE_WV_PENDING: std::sync::OnceLock<Mutex<std::collections::HashMap<String, PendingWvFetch>>> =
+    std::sync::OnceLock::new();
+static MAPGENIE_WV_READY: AtomicBool = AtomicBool::new(false);
+static MAPGENIE_REQ_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static MAPGENIE_WV_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
 
-        let data_url = format!("https://mapgenie.io/api/v1/maps/{}/data", map_id);
-        let resp = match client
-            .get(&data_url)
-            .header("Referer", "https://mapgenie.io/")
-            .header("Accept", "application/json")
-            .send()
-        {
-            Ok(r) if r.status().is_success() => Ok(r),
-            _ => {
-                let full_url = format!("https://mapgenie.io/api/v1/maps/{}/full", map_id);
-                client
-                    .get(&full_url)
-                    .header("Referer", "https://mapgenie.io/")
-                    .header("Accept", "application/json")
-                    .send()
+fn mapgenie_pending_map(
+) -> &'static Mutex<std::collections::HashMap<String, PendingWvFetch>> {
+    MAPGENIE_WV_PENDING.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn is_mapgenie_challenge(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("/_fs-ch-")
+        || lower.contains("cf-browser-verification")
+        || lower.contains("just a moment...")
+        || lower.contains("checking your browser")
+        || lower.contains("verify you are human")
+}
+
+fn ensure_mapgenie_webview(
+    app: &tauri::AppHandle,
+    show_now: bool,
+    target_url: Option<String>,
+) -> Result<tauri::WebviewWindow, String> {
+    let target_str = target_url
+        .filter(|u| u.starts_with("https://mapgenie.io"))
+        .unwrap_or_else(|| "https://mapgenie.io/".to_string());
+    let parsed_url: tauri::Url = target_str
+        .parse()
+        .unwrap_or_else(|_| "https://mapgenie.io/".parse().unwrap());
+
+    if let Some(existing) = app.get_webview_window("mapgenie-verify") {
+        if show_now {
+            let _ = existing.navigate(parsed_url);
+            show_and_focus_window(&existing);
+        }
+        return Ok(existing);
+    }
+
+    MAPGENIE_WV_READY.store(false, Ordering::SeqCst);
+    let app_handle = app.clone();
+    let win = tauri::WebviewWindowBuilder::new(
+        app,
+        "mapgenie-verify",
+        tauri::WebviewUrl::External(parsed_url),
+    )
+    .title("MapGenie Human Verification")
+    .inner_size(540.0, 680.0)
+    .min_inner_size(400.0, 480.0)
+    .center()
+    .resizable(true)
+    .visible(show_now)
+    .focused(show_now)
+    .on_navigation(|url| {
+        if url.host_str() == Some("fitrepacks-cb.invalid") {
+            let segs: Vec<&str> = url
+                .path()
+                .trim_start_matches('/')
+                .splitn(4, '/')
+                .collect();
+            if segs.len() >= 2 {
+                let req_id = segs[0];
+                let kind = segs[1];
+                if req_id == "__ready__" {
+                    MAPGENIE_WV_READY.store(true, Ordering::SeqCst);
+                    return false;
+                }
+                if kind == "captcha" {
+                    if let Ok(mut map) = mapgenie_pending_map().lock() {
+                        if let Some(mut entry) = map.remove(req_id) {
+                            if let Some(tx) = entry.sender.take() {
+                                let _ = tx.send(Err("MAPGENIE_CAPTCHA_REQUIRED:https://mapgenie.io/".to_string()));
+                            }
+                        }
+                    }
+                    return false;
+                }
+                if kind == "err" {
+                    let err_msg = segs.get(2).copied().unwrap_or("Fetch failed");
+                    if let Ok(mut map) = mapgenie_pending_map().lock() {
+                        if let Some(mut entry) = map.remove(req_id) {
+                            if let Some(tx) = entry.sender.take() {
+                                let _ = tx.send(Err(err_msg.to_string()));
+                            }
+                        }
+                    }
+                    return false;
+                }
+                if segs.len() == 4 {
+                    if let (Ok(idx), Ok(total)) = (segs[1].parse::<usize>(), segs[2].parse::<usize>()) {
+                        let chunk = segs[3].to_string();
+                        if let Ok(mut map) = mapgenie_pending_map().lock() {
+                            if let Some(entry) = map.get_mut(req_id) {
+                                if entry.chunks.len() != total {
+                                    entry.chunks = vec![None; total];
+                                }
+                                if idx < total {
+                                    entry.chunks[idx] = Some(chunk);
+                                }
+                                if entry.chunks.iter().all(|c| c.is_some()) {
+                                    let combined: String = entry
+                                        .chunks
+                                        .iter()
+                                        .filter_map(|c| c.as_ref())
+                                        .cloned()
+                                        .collect();
+                                    let mut removed = map.remove(req_id);
+                                    if let Some(mut e) = removed.take() {
+                                        if let Some(tx) = e.sender.take() {
+                                            let decoded = base64::engine::general_purpose::STANDARD
+                                                .decode(combined.as_bytes())
+                                                .map(|b| String::from_utf8_lossy(&b).to_string())
+                                                .map_err(|err| format!("Base64 decode error: {}", err));
+                                            let _ = tx.send(decoded);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        true
+    })
+    .on_page_load(move |webview, payload| {
+        if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+            let url_str = payload.url().as_str().to_string();
+            if url_str.contains("mapgenie.io") {
+                // Only mark ready once the page is past any /_fs-ch- challenge
+                let check_script = r#"
+                  (function() {
+                    try {
+                      var h = document.documentElement ? document.documentElement.innerHTML : "";
+                      var isChal = h.indexOf("/_fs-ch-") !== -1 || document.title.indexOf("Just a moment") !== -1;
+                      if (!isChal) {
+                        window.location.href = "https://fitrepacks-cb.invalid/__ready__/ok/0/0";
+                      }
+                    } catch(e) {}
+                  })();
+                "#;
+                let _ = webview.eval(check_script);
+                // Also auto-hide & emit verified after a short check if window was visible and not a challenge
+                let app_clone = app_handle.clone();
+                let win_clone = webview.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    if MAPGENIE_WV_READY.load(Ordering::SeqCst) && win_clone.is_visible().unwrap_or(false) {
+                        let _ = win_clone.hide();
+                        let _ = app_clone.emit("mapgenie-verified", ());
+                    }
+                });
             }
         }
-        .map_err(|e| e.to_string())?;
-
-        if !resp.status().is_success() {
-            return Err(format!("MapGenie Map API error: HTTP {}", resp.status()));
-        }
-
-        let bytes = resp.bytes().map_err(|e| e.to_string())?;
-        String::from_utf8(bytes.to_vec())
-            .or_else(|_| Ok(String::from_utf8_lossy(&bytes).to_string()))
     })
-    .await
-    .map_err(|e| e.to_string())?
+    .build()
+    .map_err(|e| e.to_string())?;
+
+    let app_close = app.clone();
+    let win_close = win.clone();
+    win.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = win_close.hide();
+            let _ = app_close.emit("mapgenie-verify-closed", ());
+        }
+    });
+
+    if show_now {
+        show_and_focus_window(&win);
+    }
+    Ok(win)
+}
+
+async fn fetch_via_mapgenie_webview(
+    app: &tauri::AppHandle,
+    url: &str,
+    accept: &str,
+) -> Result<String, String> {
+    let _wv_guard = MAPGENIE_WV_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+
+    let win = ensure_mapgenie_webview(app, false, Some("https://mapgenie.io/".to_string()))?;
+
+    // Wait up to 10s for initial page load if newly created
+    for _ in 0..50 {
+        if MAPGENIE_WV_READY.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+
+    let req_id = format!(
+        "mg_{}",
+        MAPGENIE_REQ_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+    if let Ok(mut map) = mapgenie_pending_map().lock() {
+        map.insert(
+            req_id.clone(),
+            PendingWvFetch {
+                chunks: Vec::new(),
+                sender: Some(tx),
+            },
+        );
+    }
+
+    let url_json = serde_json::to_string(url).unwrap_or_default();
+    let accept_json = serde_json::to_string(accept).unwrap_or_default();
+    let req_id_json = serde_json::to_string(&req_id).unwrap_or_default();
+
+    let script = format!(
+        r#"(async function() {{
+          const reqId = {req_id_json};
+          try {{
+            const res = await fetch({url_json}, {{
+              credentials: "include",
+              referrer: "https://mapgenie.io/",
+              headers: {{
+                "Accept": {accept_json},
+                "Accept-Language": "en-US,en;q=0.9"
+              }}
+            }});
+            if (!res.ok) {{
+              window.location.href = "https://fitrepacks-cb.invalid/" + reqId + "/err/" + encodeURIComponent("HTTP_" + res.status);
+              return;
+            }}
+            const text = await res.text();
+            const lower = text.toLowerCase();
+            if (lower.indexOf("/_fs-ch-") !== -1 || lower.indexOf("just a moment...") !== -1 || lower.indexOf("verify you are human") !== -1) {{
+              window.location.href = "https://fitrepacks-cb.invalid/" + reqId + "/captcha/0/0";
+              return;
+            }}
+            const bytes = new TextEncoder().encode(text);
+            let bin = "";
+            const step = 0x8000;
+            for (let i = 0; i < bytes.length; i += step) {{
+              bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+            }}
+            const b64 = btoa(bin);
+            const chunkSize = 256000;
+            const total = Math.max(1, Math.ceil(b64.length / chunkSize));
+            const yieldFrame = function() {{
+              return new Promise(function(resolve) {{
+                const mc = new MessageChannel();
+                mc.port1.onmessage = function() {{ resolve(); }};
+                mc.port2.postMessage(null);
+              }});
+            }};
+            for (let idx = 0; idx < total; idx++) {{
+              const chunk = b64.slice(idx * chunkSize, (idx + 1) * chunkSize);
+              window.location.href = "https://fitrepacks-cb.invalid/" + reqId + "/" + idx + "/" + total + "/" + chunk;
+              if (total > 1 && idx + 1 < total) {{
+                await yieldFrame();
+              }}
+            }}
+          }} catch (e) {{
+            window.location.href = "https://fitrepacks-cb.invalid/" + reqId + "/err/" + encodeURIComponent(String(e));
+          }}
+        }})();"#,
+    );
+
+    if let Err(e) = win.eval(&script) {
+        if let Ok(mut map) = mapgenie_pending_map().lock() {
+            map.remove(&req_id);
+        }
+        return Err(e.to_string());
+    }
+
+    match tokio::time::timeout(std::time::Duration::from_secs(20), rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err("MapGenie webview channel closed".to_string()),
+        Err(_) => {
+            if let Ok(mut map) = mapgenie_pending_map().lock() {
+                map.remove(&req_id);
+            }
+            Err("MapGenie webview fetch timed out".to_string())
+        }
+    }
 }
 
 #[command]
-async fn fetch_mapgenie_page(game_slug: String, map_slug: String) -> Result<String, String> {
+async fn open_mapgenie_verify_window(app: tauri::AppHandle, url: Option<String>) -> Result<(), String> {
+    let _ = ensure_mapgenie_webview(&app, true, url)?;
+    Ok(())
+}
+
+#[command]
+async fn fetch_mapgenie_games(app: tauri::AppHandle) -> Result<String, String> {
+    let text = fetch_via_mapgenie_webview(
+        &app,
+        "https://mapgenie.io/api/v1/games",
+        "application/json",
+    )
+    .await?;
+    if is_mapgenie_challenge(&text) || !text.trim_start().starts_with('[') {
+        return Err("MAPGENIE_CAPTCHA_REQUIRED:https://mapgenie.io/".to_string());
+    }
+    Ok(text)
+}
+
+#[command]
+async fn fetch_mapgenie_map(app: tauri::AppHandle, map_id: u64) -> Result<String, String> {
+    let data_url = format!("https://mapgenie.io/api/v1/maps/{}/data", map_id);
+    let data_res = fetch_via_mapgenie_webview(&app, &data_url, "application/json").await;
+    let text = match data_res {
+        Ok(t)
+            if (t.trim_start().starts_with('{') || t.trim_start().starts_with('['))
+                && !is_mapgenie_challenge(&t)
+                && t.contains("\"latitude\"") =>
+        {
+            t
+        }
+        fallback => {
+            let full_url = format!("https://mapgenie.io/api/v1/maps/{}/full", map_id);
+            match fetch_via_mapgenie_webview(&app, &full_url, "application/json").await {
+                Ok(ft)
+                    if (ft.trim_start().starts_with('{') || ft.trim_start().starts_with('['))
+                        && !is_mapgenie_challenge(&ft) =>
+                {
+                    ft
+                }
+                _ => fallback?,
+            }
+        }
+    };
+    let trimmed = text.trim_start();
+    if is_mapgenie_challenge(&text) || (!trimmed.starts_with('{') && !trimmed.starts_with('[')) {
+        return Err("MAPGENIE_CAPTCHA_REQUIRED:https://mapgenie.io/".to_string());
+    }
+    Ok(text)
+}
+
+#[command]
+async fn fetch_mapgenie_page(
+    app: tauri::AppHandle,
+    game_slug: String,
+    map_slug: String,
+) -> Result<String, String> {
+    let url = format!("https://mapgenie.io/{}/maps/{}", game_slug, map_slug);
+    let text = fetch_via_mapgenie_webview(
+        &app,
+        &url,
+        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    )
+    .await?;
+    if is_mapgenie_challenge(&text) {
+        return Err(format!("MAPGENIE_CAPTCHA_REQUIRED:{}", url));
+    }
+    Ok(text)
+}
+
+#[command]
+async fn fetch_wand_page(path: String) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
+        let trimmed = path.trim().trim_start_matches('/');
+        let safe_path = if trimmed.is_empty() {
+            "maps".to_string()
+        } else if trimmed == "maps" || trimmed.starts_with("maps/") {
+            trimmed.to_string()
+        } else {
+            format!("maps/{}", trimmed)
+        };
+
         let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(12))
+            .timeout(std::time::Duration::from_secs(20))
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
             .gzip(true)
             .brotli(true)
@@ -2528,16 +3113,25 @@ async fn fetch_mapgenie_page(game_slug: String, map_slug: String) -> Result<Stri
             .build()
             .map_err(|e| e.to_string())?;
 
-        let url = format!("https://mapgenie.io/{}/maps/{}", game_slug, map_slug);
+        let url = format!("https://wand.com/{}", safe_path);
         let resp = client
             .get(&url)
-            .header("Referer", "https://mapgenie.io/")
-            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Referer", "https://wand.com/maps")
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8")
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Sec-Ch-Ua", "\"Chromium\";v=\"128\", \"Not;A=Brand\";v=\"24\", \"Google Chrome\";v=\"128\"")
+            .header("Sec-Ch-Ua-Mobile", "?0")
+            .header("Sec-Ch-Ua-Platform", "\"Windows\"")
+            .header("Sec-Fetch-Dest", "document")
+            .header("Sec-Fetch-Mode", "navigate")
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-User", "?1")
+            .header("Upgrade-Insecure-Requests", "1")
             .send()
             .map_err(|e| e.to_string())?;
 
         if !resp.status().is_success() {
-            return Err(format!("MapGenie page error: HTTP {}", resp.status()));
+            return Err(format!("Wand page error: HTTP {}", resp.status()));
         }
 
         let bytes = resp.bytes().map_err(|e| e.to_string())?;
@@ -3501,16 +4095,123 @@ fn update_overlay_shortcut_config(config: OverlayShortcutConfig) {
 }
 
 #[cfg(target_os = "windows")]
-fn force_bring_window_to_top(window: &tauri::WebviewWindow) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
-        SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
+fn get_foreground_running_game_hwnd() -> Option<isize> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     };
-    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus, keybd_event, KEYEVENTF_KEYUP, VK_MENU};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-    println!("[Overlay Backend] Bringing window '{}' to top and focusing...", window.label());
+    unsafe {
+        let fg_hwnd = GetForegroundWindow();
+        if fg_hwnd.0.is_null() {
+            return None;
+        }
+        let mut fg_pid: u32 = 0;
+        GetWindowThreadProcessId(fg_hwnd, Some(&mut fg_pid));
+        if fg_pid == 0 || fg_pid == std::process::id() {
+            return None;
+        }
+
+        let mut fg_exe_name = String::new();
+        if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, fg_pid) {
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            if QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_FORMAT(0),
+                windows::core::PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok()
+            {
+                let full_path = String::from_utf16_lossy(&buf[..len as usize]);
+                if let Some(fname) = Path::new(&full_path).file_name().and_then(|f| f.to_str()) {
+                    fg_exe_name = fname.to_lowercase();
+                }
+            }
+            let _ = CloseHandle(handle);
+        }
+
+        if let Ok(lock) = RUNNING_GAMES.lock() {
+            if let Some(ref map) = *lock {
+                for info in map.values() {
+                    if info.tracked_pids.contains(&fg_pid) {
+                        return Some(fg_hwnd.0 as isize);
+                    }
+                    if !fg_exe_name.is_empty() {
+                        let active_name = Path::new(&info.active_exe)
+                            .file_name()
+                            .and_then(|f| f.to_str())
+                            .unwrap_or(&info.active_exe)
+                            .to_lowercase();
+                        if !active_name.is_empty() && active_name == fg_exe_name {
+                            return Some(fg_hwnd.0 as isize);
+                        }
+                        for cand in &info.candidate_exes {
+                            let cand_name = Path::new(cand)
+                                .file_name()
+                                .and_then(|f| f.to_str())
+                                .unwrap_or(cand)
+                                .to_lowercase();
+                            if !cand_name.is_empty() && cand_name == fg_exe_name {
+                                return Some(fg_hwnd.0 as isize);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+fn get_foreground_running_game_hwnd() -> Option<isize> {
+    if has_running_game() {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn restore_game_focus() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, IsIconic, IsWindow, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    let target_raw = LAST_GAME_HWND.lock().ok().and_then(|g| *g);
+    if let Some(raw) = target_raw {
+        let game_hwnd = windows::Win32::Foundation::HWND(raw as _);
+        unsafe {
+            if !IsWindow(game_hwnd).as_bool() {
+                return;
+            }
+            if IsIconic(game_hwnd).as_bool() {
+                let _ = ShowWindow(game_hwnd, SW_RESTORE);
+            }
+            let _ = BringWindowToTop(game_hwnd);
+            let _ = SetForegroundWindow(game_hwnd);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn restore_game_focus() {}
+
+#[cfg(target_os = "windows")]
+fn force_bring_window_to_top(window: &tauri::WebviewWindow) {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, IsIconic, IsWindow, SetForegroundWindow, SetWindowPos, ShowWindow,
+        HWND_TOPMOST, SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
+    };
+
+    println!("[Overlay Backend] Bringing window '{}' to top fullscreen and focusing...", window.label());
     let _ = window.show();
     let _ = window.set_always_on_top(true);
     let _ = window.unminimize();
@@ -3518,32 +4219,58 @@ fn force_bring_window_to_top(window: &tauri::WebviewWindow) {
 
     if let Ok(h) = window.hwnd() {
         let hwnd = windows::Win32::Foundation::HWND(h.0 as _);
+        let ref_hwnd = LAST_GAME_HWND
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|raw| windows::Win32::Foundation::HWND(raw as _))
+            .filter(|&gh| unsafe { IsWindow(gh).as_bool() })
+            .unwrap_or(hwnd);
+
         unsafe {
-            let fg_hwnd = GetForegroundWindow();
-            let fg_thread_id = GetWindowThreadProcessId(fg_hwnd, None);
-            let current_thread_id = GetCurrentThreadId();
+            if !IsWindow(hwnd).as_bool() {
+                return;
+            }
 
-            let attached = if fg_thread_id != 0 && fg_thread_id != current_thread_id {
-                AttachThreadInput(current_thread_id, fg_thread_id, true).as_bool()
-            } else {
-                false
-            };
-
-            // Press and release ALT key to bypass Windows focus stealing lock if active
-            keybd_event(VK_MENU.0 as u8, 0, Default::default(), 0);
-            keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
-
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
             let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+
+            // Cover the full monitor where the game is running
+            let hmon = MonitorFromWindow(ref_hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                let rc = mi.rcMonitor;
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    rc.left,
+                    rc.top,
+                    rc.right - rc.left,
+                    rc.bottom - rc.top,
+                    SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+                );
+            } else {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                        | SWP_SHOWWINDOW
+                        | SWP_NOOWNERZORDER,
+                );
+            }
+
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
-            let _ = SetActiveWindow(hwnd);
-            let _ = SetFocus(hwnd);
-
-            if attached {
-                let _ = AttachThreadInput(current_thread_id, fg_thread_id, false);
-            }
         }
     }
 }
@@ -3551,6 +4278,452 @@ fn force_bring_window_to_top(window: &tauri::WebviewWindow) {
 static ACTIVE_GAME_OVERLAY_INFO: Mutex<Option<(String, String, String)>> = Mutex::new(None);
 static LAST_OVERLAY_TOGGLE_TS: Mutex<Option<Instant>> = Mutex::new(None);
 static SAVED_OVERLAY_SIZE: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+static LAST_GAME_HWND: Mutex<Option<isize>> = Mutex::new(None);
+static LAST_OVERLAY_HINT_GAME: Mutex<Option<String>> = Mutex::new(None);
+static OVERLAY_SHOULD_BE_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OVERLAY_CREATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_OVERLAY_SHOW_TS: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn mark_overlay_shown_now() {
+    if let Ok(mut lock) = LAST_OVERLAY_SHOW_TS.lock() {
+        *lock = Some(Instant::now());
+    }
+}
+
+fn overlay_recently_shown(within_ms: u128) -> bool {
+    if let Ok(lock) = LAST_OVERLAY_SHOW_TS.lock() {
+        if let Some(ts) = *lock {
+            return ts.elapsed().as_millis() < within_ms;
+        }
+    }
+    false
+}
+
+fn is_overlay_currently_visible(app_handle: &tauri::AppHandle) -> bool {
+    if OVERLAY_SHOULD_BE_VISIBLE.load(Ordering::SeqCst) {
+        return true;
+    }
+    if let Some(overlay_win) = app_handle.get_webview_window("map-overlay") {
+        if overlay_win.is_visible().unwrap_or(false) {
+            return true;
+        }
+        #[cfg(target_os = "windows")]
+        if let Ok(h) = overlay_win.hwnd() {
+            use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+            let hwnd = windows::Win32::Foundation::HWND(h.0 as _);
+            if unsafe { IsWindowVisible(hwnd).as_bool() } {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_overlay_foreground(app_handle: &tauri::AppHandle) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, GA_ROOT,
+        };
+        let Some(overlay_win) = app_handle.get_webview_window("map-overlay") else {
+            return false;
+        };
+        let Ok(h) = overlay_win.hwnd() else {
+            return false;
+        };
+        let overlay_hwnd = h.0 as isize;
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() {
+                return false;
+            }
+            if fg.0 as isize == overlay_hwnd {
+                return true;
+            }
+            let root = GetAncestor(fg, GA_ROOT);
+            if root.0 as isize == overlay_hwnd {
+                return true;
+            }
+            let mut fg_pid: u32 = 0;
+            GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+            let main_hwnd = app_handle
+                .get_webview_window("main")
+                .and_then(|w| w.hwnd().ok())
+                .map(|mh| mh.0 as isize);
+            return fg_pid == std::process::id() && main_hwnd != Some(fg.0 as isize);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        app_handle
+            .get_webview_window("map-overlay")
+            .and_then(|w| w.is_focused().ok())
+            .unwrap_or(false)
+    }
+}
+
+fn hide_overlay_window_cleanly(app_handle: &tauri::AppHandle, should_restore_focus: bool) {
+    OVERLAY_SHOULD_BE_VISIBLE.store(false, Ordering::SeqCst);
+
+    // Hide immediately via Tauri's thread-safe handle
+    if let Some(browser_wv) = app_handle.get_webview("overlay-browser") {
+        let _ = browser_wv.hide();
+    }
+    if let Some(overlay_win) = app_handle.get_webview_window("map-overlay") {
+        let _ = overlay_win.set_always_on_top(false);
+        let _ = overlay_win.hide();
+
+        // Drop HWND_TOPMOST and hide asynchronously at the OS level right away so a lagged UI thread cannot keep it on top
+        #[cfg(target_os = "windows")]
+        if let Ok(h) = overlay_win.hwnd() {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetWindowPos, ShowWindowAsync, HWND_NOTOPMOST, SWP_ASYNCWINDOWPOS,
+                SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+            };
+            let hwnd = windows::Win32::Foundation::HWND(h.0 as _);
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE
+                        | SWP_NOSIZE
+                        | SWP_HIDEWINDOW
+                        | SWP_NOACTIVATE
+                        | SWP_ASYNCWINDOWPOS,
+                );
+                let _ = ShowWindowAsync(hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    // Also enforce HWND_NOTOPMOST + SW_HIDE on the main UI thread
+    let app_clone = app_handle.clone();
+    let _ = app_handle.run_on_main_thread(move || {
+        if let Some(browser_wv) = app_clone.get_webview("overlay-browser") {
+            let _ = browser_wv.hide();
+        }
+        if let Some(overlay_win) = app_clone.get_webview_window("map-overlay") {
+            let _ = overlay_win.set_always_on_top(false);
+            #[cfg(target_os = "windows")]
+            if let Ok(h) = overlay_win.hwnd() {
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    SetWindowPos, ShowWindow, HWND_NOTOPMOST, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+                    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+                };
+                let hwnd = windows::Win32::Foundation::HWND(h.0 as _);
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_NOTOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_HIDEWINDOW | SWP_NOACTIVATE,
+                    );
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+            let _ = overlay_win.hide();
+            println!(
+                "[Overlay Backend] Hidden 'map-overlay' (is_visible={})",
+                overlay_win.is_visible().unwrap_or(false)
+            );
+        }
+    });
+    if should_restore_focus {
+        std::thread::spawn(|| {
+            restore_game_focus();
+        });
+    }
+}
+
+#[allow(dead_code)]
+fn show_overlay_hint_toast_once(
+    app_handle: &tauri::AppHandle,
+    game_id: &str,
+    game_hwnd: Option<isize>,
+) {
+    {
+        if let Ok(mut lock) = LAST_OVERLAY_HINT_GAME.lock() {
+            if lock.as_deref() == Some(game_id) {
+                return;
+            }
+            *lock = Some(game_id.to_string());
+        }
+    }
+
+    let config = {
+        if let Ok(lock) = OVERLAY_SHORTCUT_CONFIG.lock() {
+            lock.clone().unwrap_or_else(|| OverlayShortcutConfig {
+                enabled: true,
+                keyboard_shortcut: "Shift+Tab".to_string(),
+                controller_shortcut: "Select+Start".to_string(),
+            })
+        } else {
+            OverlayShortcutConfig {
+                enabled: true,
+                keyboard_shortcut: "Shift+Tab".to_string(),
+                controller_shortcut: "Select+Start".to_string(),
+            }
+        }
+    };
+
+    if !config.enabled {
+        return;
+    }
+
+    let kb = if config.keyboard_shortcut.trim().is_empty() {
+        "Shift+Tab".to_string()
+    } else {
+        config.keyboard_shortcut.trim().to_string()
+    };
+    let pad = if config.controller_shortcut.trim().is_empty() {
+        "Select+Start".to_string()
+    } else {
+        config.controller_shortcut.trim().to_string()
+    };
+
+    let pad_display = if pad == "Select+Start" {
+        "Select+Options".to_string()
+    } else {
+        pad
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app_handle;
+        std::thread::spawn(move || {
+            use windows::core::w;
+            use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+            use windows::Win32::Graphics::Gdi::{
+                BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW,
+                EndPaint, FillRect, GetMonitorInfoW, MonitorFromWindow, RoundRect, SelectObject,
+                SetBkMode, SetTextColor, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+                DEFAULT_QUALITY, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, FF_SWISS, MONITORINFO,
+                MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+            };
+            use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+                KillTimer, PostQuitMessage, RegisterClassW, SetTimer, ShowWindow, TranslateMessage,
+                MSG, SW_SHOWNOACTIVATE, WM_CREATE, WM_DESTROY, WM_PAINT, WM_TIMER, WNDCLASSW,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+            };
+
+            let line1_str = if !pad_display.is_empty() && pad_display != "Disabled" {
+                format!("Press {} or {}", kb, pad_display)
+            } else {
+                format!("Press {}", kb)
+            };
+            let line2_str = "to open FitRepacks Overlay".to_string();
+
+            let mut line1: Vec<u16> = line1_str.encode_utf16().collect();
+            line1.push(0);
+            let mut line2: Vec<u16> = line2_str.encode_utf16().collect();
+            line2.push(0);
+
+            static TOAST_TEXT: Mutex<Option<(Vec<u16>, Vec<u16>)>> = Mutex::new(None);
+            if let Ok(mut lock) = TOAST_TEXT.lock() {
+                *lock = Some((line1, line2));
+            }
+
+            unsafe extern "system" fn toast_wnd_proc(
+                hwnd: HWND,
+                msg: u32,
+                wparam: WPARAM,
+                lparam: LPARAM,
+            ) -> LRESULT {
+                match msg {
+                    WM_CREATE => {
+                        let _ = SetTimer(hwnd, 1, 4500, None);
+                        LRESULT(0)
+                    }
+                    WM_TIMER => {
+                        let _ = KillTimer(hwnd, 1);
+                        let _ = DestroyWindow(hwnd);
+                        LRESULT(0)
+                    }
+                    WM_PAINT => {
+                        let mut ps = PAINTSTRUCT::default();
+                        let hdc = BeginPaint(hwnd, &mut ps);
+
+                        // Background #0B101B
+                        let bg_brush = CreateSolidBrush(COLORREF(0x001B100B));
+                        let border_pen = CreatePen(PS_SOLID, 2, COLORREF(0x0081B910)); // #10B981 in BGR
+                        let old_brush = SelectObject(hdc, bg_brush);
+                        let old_pen = SelectObject(hdc, border_pen);
+                        let _ = RoundRect(hdc, 0, 0, 320, 68, 12, 12);
+                        SelectObject(hdc, old_brush);
+                        SelectObject(hdc, old_pen);
+                        let _ = DeleteObject(bg_brush);
+                        let _ = DeleteObject(border_pen);
+
+                        // Left emerald accent bar
+                        let accent_brush = CreateSolidBrush(COLORREF(0x0081B910));
+                        let bar_rect = RECT {
+                            left: 10,
+                            top: 12,
+                            right: 15,
+                            bottom: 56,
+                        };
+                        let _ = FillRect(hdc, &bar_rect, accent_brush);
+                        let _ = DeleteObject(accent_brush);
+
+                        let _ = SetBkMode(hdc, TRANSPARENT);
+                        let font_bold = CreateFontW(
+                            18,
+                            0,
+                            0,
+                            0,
+                            700,
+                            0,
+                            0,
+                            0,
+                            DEFAULT_CHARSET.0 as u32,
+                            OUT_DEFAULT_PRECIS.0 as u32,
+                            CLIP_DEFAULT_PRECIS.0 as u32,
+                            DEFAULT_QUALITY.0 as u32,
+                            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+                            w!("Segoe UI"),
+                        );
+                        let font_sub = CreateFontW(
+                            15,
+                            0,
+                            0,
+                            0,
+                            400,
+                            0,
+                            0,
+                            0,
+                            DEFAULT_CHARSET.0 as u32,
+                            OUT_DEFAULT_PRECIS.0 as u32,
+                            CLIP_DEFAULT_PRECIS.0 as u32,
+                            DEFAULT_QUALITY.0 as u32,
+                            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+                            w!("Segoe UI"),
+                        );
+
+                        if let Ok(lock) = TOAST_TEXT.lock() {
+                            if let Some((ref l1, ref l2)) = *lock {
+                                let old_font = SelectObject(hdc, font_bold);
+                                SetTextColor(hdc, COLORREF(0x00FFFFFF));
+                                let mut r1 = RECT {
+                                    left: 26,
+                                    top: 13,
+                                    right: 308,
+                                    bottom: 36,
+                                };
+                                let mut l1_buf = l1[..l1.len().saturating_sub(1)].to_vec();
+                                let _ = DrawTextW(
+                                    hdc,
+                                    &mut l1_buf,
+                                    &mut r1,
+                                    DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
+                                );
+
+                                SelectObject(hdc, font_sub);
+                                SetTextColor(hdc, COLORREF(0x00B8A394)); // #94A3B8 in BGR
+                                let mut r2 = RECT {
+                                    left: 26,
+                                    top: 35,
+                                    right: 308,
+                                    bottom: 56,
+                                };
+                                let mut l2_buf = l2[..l2.len().saturating_sub(1)].to_vec();
+                                let _ = DrawTextW(
+                                    hdc,
+                                    &mut l2_buf,
+                                    &mut r2,
+                                    DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
+                                );
+                                SelectObject(hdc, old_font);
+                            }
+                        }
+
+                        let _ = DeleteObject(font_bold);
+                        let _ = DeleteObject(font_sub);
+                        let _ = EndPaint(hwnd, &ps);
+                        LRESULT(0)
+                    }
+                    WM_DESTROY => {
+                        PostQuitMessage(0);
+                        LRESULT(0)
+                    }
+                    _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+                }
+            }
+
+            unsafe {
+                let hinstance = GetModuleHandleW(None).unwrap_or_default();
+                let class_name = w!("FitRepacksOverlayHintClass");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(toast_wnd_proc),
+                    hInstance: hinstance.into(),
+                    lpszClassName: class_name,
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+
+                let mut x = 1560;
+                let mut y = 88;
+                let ref_hwnd = game_hwnd
+                    .map(|raw| HWND(raw as _))
+                    .unwrap_or(HWND::default());
+                let hmon = MonitorFromWindow(ref_hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    x = mi.rcMonitor.right - 340;
+                    y = mi.rcMonitor.top + 88;
+                }
+
+                if let Ok(hwnd) = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                    class_name,
+                    w!("FitRepacks Overlay Hint"),
+                    WS_POPUP,
+                    x,
+                    y,
+                    320,
+                    68,
+                    None,
+                    None,
+                    hinstance,
+                    None,
+                ) {
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    let mut msg = MSG::default();
+                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+            }
+        });
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app_handle, kb, pad_display, game_hwnd);
+    }
+}
+
+#[allow(dead_code)]
+fn has_running_game() -> bool {
+    if let Ok(lock) = RUNNING_GAMES.lock() {
+        if let Some(ref map) = *lock {
+            return !map.is_empty();
+        }
+    }
+    false
+}
 
 fn show_or_create_overlay(
     app_handle: &tauri::AppHandle,
@@ -3565,11 +4738,10 @@ fn show_or_create_overlay(
 
     let (game_slug, map_slug, game_title) = {
         if let Ok(lock) = ACTIVE_GAME_OVERLAY_INFO.lock() {
-            lock.clone().unwrap_or_else(|| {
-                ("mafia-2".into(), "empire-bay".into(), "Mafia II".into())
-            })
+            lock.clone()
+                .unwrap_or_else(|| (String::new(), "default".into(), String::new()))
         } else {
-            ("mafia-2".into(), "empire-bay".into(), "Mafia II".into())
+            (String::new(), "default".into(), String::new())
         }
     };
 
@@ -3577,17 +4749,20 @@ fn show_or_create_overlay(
         let is_vis = overlay_win.is_visible().unwrap_or(false);
         let is_min = overlay_win.is_minimized().unwrap_or(false);
         if toggle_if_visible && is_vis && !is_min {
-            let _ = overlay_win.hide();
+            hide_overlay_window_cleanly(app_handle, true);
             return;
         }
 
+        OVERLAY_SHOULD_BE_VISIBLE.store(true, Ordering::SeqCst);
+        mark_overlay_shown_now();
+        use tauri::Emitter;
+        let _ = app_handle.emit("overlay-shown", ());
+
         #[cfg(target_os = "windows")]
         {
-            force_bring_window_to_top(&overlay_win);
             let win_clone = overlay_win.clone();
-            std::thread::spawn(move || {
-                for delay in [60, 180] {
-                    std::thread::sleep(std::time::Duration::from_millis(delay));
+            let _ = app_handle.run_on_main_thread(move || {
+                if OVERLAY_SHOULD_BE_VISIBLE.load(Ordering::SeqCst) {
                     force_bring_window_to_top(&win_clone);
                 }
             });
@@ -3599,7 +4774,6 @@ fn show_or_create_overlay(
             let _ = overlay_win.set_focus();
         }
 
-        use tauri::Emitter;
         let _ = app_handle.emit("map-overlay-change", serde_json::json!({
             "gameSlug": game_slug,
             "mapSlug": map_slug,
@@ -3624,35 +4798,65 @@ fn show_or_create_overlay(
         tauri::WebviewUrl::App("map-overlay.html".into())
     };
 
-    let builder = tauri::WebviewWindowBuilder::new(
-        app_handle,
-        "map-overlay",
-        target_url,
-    )
-    .title(if game_title.is_empty() { "Game Map Overlay" } else { &game_title })
-    .inner_size(init_w, init_h)
-    .min_inner_size(160.0, 160.0)
-    .resizable(true)
-    .always_on_top(true)
-    .decorations(false)
-    .transparent(false)
-    .shadow(false)
-    .center()
-    .focused(true);
-
-    if let Ok(win) = builder.build() {
-        #[cfg(target_os = "windows")]
-        {
-            force_bring_window_to_top(&win);
-            let win_clone = win.clone();
-            std::thread::spawn(move || {
-                for delay in [60, 180, 350] {
-                    std::thread::sleep(std::time::Duration::from_millis(delay));
-                    force_bring_window_to_top(&win_clone);
-                }
-            });
-        }
+    if OVERLAY_CREATING.swap(true, Ordering::SeqCst) {
+        return;
     }
+
+    OVERLAY_SHOULD_BE_VISIBLE.store(true, Ordering::SeqCst);
+    mark_overlay_shown_now();
+    let app_async = app_handle.clone();
+    let title_owned = if game_title.is_empty() {
+        "Game Overlay".to_string()
+    } else {
+        game_title.clone()
+    };
+    tauri::async_runtime::spawn(async move {
+        if !OVERLAY_SHOULD_BE_VISIBLE.load(Ordering::SeqCst) {
+            OVERLAY_CREATING.store(false, Ordering::SeqCst);
+            return;
+        }
+        let builder = tauri::WebviewWindowBuilder::new(
+            &app_async,
+            "map-overlay",
+            target_url,
+        )
+        .title(&title_owned)
+        .inner_size(init_w, init_h)
+        .min_inner_size(320.0, 240.0)
+        .resizable(false)
+        .always_on_top(true)
+        .decorations(false)
+        .transparent(true)
+        .skip_taskbar(true)
+        .shadow(false)
+        .visible(false)
+        .focused(true);
+
+        let build_res = builder.build();
+        OVERLAY_CREATING.store(false, Ordering::SeqCst);
+
+        if let Ok(win) = build_res {
+            mark_overlay_shown_now();
+            #[cfg(target_os = "windows")]
+            {
+                let app_main = app_async.clone();
+                let _ = app_main.run_on_main_thread(move || {
+                    if OVERLAY_SHOULD_BE_VISIBLE.load(Ordering::SeqCst) {
+                        force_bring_window_to_top(&win);
+                    } else {
+                        let _ = win.hide();
+                    }
+                });
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                if OVERLAY_SHOULD_BE_VISIBLE.load(Ordering::SeqCst) {
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+            }
+        }
+    });
 }
 
 fn toggle_map_overlay_from_backend(app_handle: &tauri::AppHandle) {
@@ -3664,7 +4868,32 @@ fn toggle_map_overlay_from_backend(app_handle: &tauri::AppHandle) {
         }
         *lock = Some(Instant::now());
     }
+
+    // If the overlay is already visible (even if unfocused or minimized), toggle it closed.
+    // Only restore focus to the game if the overlay itself was actually in the foreground.
+    if is_overlay_currently_visible(app_handle) {
+        let should_restore = is_overlay_foreground(app_handle);
+        hide_overlay_window_cleanly(app_handle, should_restore);
+        return;
+    }
+
+    // Only open the overlay when a running game's window is currently in the foreground
+    let Some(game_hwnd) = get_foreground_running_game_hwnd() else {
+        println!("[Overlay Backend] Overlay shortcut ignored: running game is not in the foreground.");
+        return;
+    };
+
+    if let Ok(mut lock) = LAST_GAME_HWND.lock() {
+        *lock = Some(game_hwnd);
+    }
+
+    println!("[Overlay Backend] Toggling overlay over foreground game...");
     show_or_create_overlay(app_handle, true, None);
+}
+
+#[command]
+fn hide_map_overlay_cmd(app_handle: tauri::AppHandle, restore_focus: Option<bool>) {
+    hide_overlay_window_cleanly(&app_handle, restore_focus.unwrap_or(true));
 }
 
 #[command]
@@ -3713,9 +4942,9 @@ fn get_active_overlay_game() -> ActiveOverlayGameInfo {
         }
     }
     ActiveOverlayGameInfo {
-        game_slug: "mafia-2".to_string(),
-        map_slug: "empire-bay".to_string(),
-        game_title: "Mafia II".to_string(),
+        game_slug: String::new(),
+        map_slug: "default".to_string(),
+        game_title: String::new(),
     }
 }
 
@@ -3733,14 +4962,16 @@ fn set_active_overlay_game(game_slug: String, map_slug: Option<String>, game_tit
 #[command]
 fn force_overlay_focus(app_handle: tauri::AppHandle, label: Option<String>) {
     let target_label = label.unwrap_or_else(|| "map-overlay".to_string());
+    if target_label == "map-overlay" && !OVERLAY_SHOULD_BE_VISIBLE.load(Ordering::SeqCst) {
+        return;
+    }
     if let Some(window) = app_handle.get_webview_window(&target_label) {
         #[cfg(target_os = "windows")]
         {
-            force_bring_window_to_top(&window);
             let win_clone = window.clone();
-            std::thread::spawn(move || {
-                for delay in [50, 150] {
-                    std::thread::sleep(std::time::Duration::from_millis(delay));
+            let is_map_overlay = target_label == "map-overlay";
+            let _ = app_handle.run_on_main_thread(move || {
+                if !is_map_overlay || OVERLAY_SHOULD_BE_VISIBLE.load(Ordering::SeqCst) {
                     force_bring_window_to_top(&win_clone);
                 }
             });
@@ -3869,6 +5100,8 @@ fn start_global_overlay_shortcut_listener(app_handle: tauri::AppHandle) {
 
         let mut key_was_down = false;
         let mut pad_was_down = false;
+        let mut esc_was_down = false;
+        let mut stuck_check_ticks: u32 = 0;
         let mut last_trigger_time = std::time::Instant::now();
 
         loop {
@@ -3876,21 +5109,24 @@ fn start_global_overlay_shortcut_listener(app_handle: tauri::AppHandle) {
                 if let Ok(lock) = OVERLAY_SHORTCUT_CONFIG.lock() {
                     lock.clone().unwrap_or_else(|| OverlayShortcutConfig {
                         enabled: true,
-                        keyboard_shortcut: "F9".to_string(),
+                        keyboard_shortcut: "Shift+Tab".to_string(),
                         controller_shortcut: "Select+Start".to_string(),
                     })
                 } else {
                     OverlayShortcutConfig {
                         enabled: true,
-                        keyboard_shortcut: "F9".to_string(),
+                        keyboard_shortcut: "Shift+Tab".to_string(),
                         controller_shortcut: "Select+Start".to_string(),
                     }
                 }
             };
 
-            if !config.enabled {
+            let overlay_currently_visible = is_overlay_currently_visible(&app_handle);
+
+            if !config.enabled && !overlay_currently_visible {
                 key_was_down = false;
                 pad_was_down = false;
+                esc_was_down = false;
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 continue;
             }
@@ -3907,9 +5143,12 @@ fn start_global_overlay_shortcut_listener(app_handle: tauri::AppHandle) {
                     let ctrl_down = is_key_pressed(0x11);
                     let shift_down = is_key_pressed(0x10);
                     let alt_down = is_key_pressed(0x12);
+                    let tab_down = is_key_pressed(0x09);
                     let m_down = is_key_pressed(0x4D);
 
-                    if kb_shortcut.eq_ignore_ascii_case("F9") && is_key_pressed(0x78) {
+                    if (kb_shortcut.eq_ignore_ascii_case("Shift+Tab") || kb_shortcut.eq_ignore_ascii_case("Shift + Tab")) && shift_down && tab_down && !ctrl_down && !alt_down {
+                        key_is_down = true;
+                    } else if kb_shortcut.eq_ignore_ascii_case("F9") && is_key_pressed(0x78) {
                         key_is_down = true;
                     } else if kb_shortcut.eq_ignore_ascii_case("F8") && is_key_pressed(0x77) {
                         key_is_down = true;
@@ -4007,13 +5246,53 @@ fn start_global_overlay_shortcut_listener(app_handle: tauri::AppHandle) {
             key_was_down = key_is_down;
             pad_was_down = pad_is_down;
 
+            let esc_is_down = unsafe { (GetAsyncKeyState(0x1B) as u16 & 0x8000) != 0 };
+            let triggered_esc = esc_is_down && !esc_was_down;
+            esc_was_down = esc_is_down;
+
             if (triggered_key || triggered_pad) && last_trigger_time.elapsed().as_millis() > 400 {
-                last_trigger_time = std::time::Instant::now();
-                println!(
-                    "[Overlay Listener] Triggered via: key={}, pad={}",
-                    triggered_key, triggered_pad
-                );
-                toggle_map_overlay_from_backend(&app_handle);
+                if config.enabled || overlay_currently_visible {
+                    last_trigger_time = std::time::Instant::now();
+                    println!(
+                        "[Overlay Listener] Triggered via: key={}, pad={}",
+                        triggered_key, triggered_pad
+                    );
+                    toggle_map_overlay_from_backend(&app_handle);
+                }
+            }
+
+            // If Escape is pressed while the overlay is stuck visible & unfocused (or supposed to be hidden), close it immediately
+            if triggered_esc
+                && overlay_currently_visible
+                && !OVERLAY_CREATING.load(Ordering::SeqCst)
+                && (!is_overlay_foreground(&app_handle) || !OVERLAY_SHOULD_BE_VISIBLE.load(Ordering::SeqCst))
+            {
+                println!("[Overlay Listener] Escape pressed while unfocused/stuck overlay visible -> hiding overlay.");
+                hide_overlay_window_cleanly(&app_handle, false);
+            }
+
+            // Auto-hide overlay immediately when Alt+Tab is pressed or focus moves to another app
+            if OVERLAY_SHOULD_BE_VISIBLE.load(Ordering::SeqCst) && !OVERLAY_CREATING.load(Ordering::SeqCst) {
+                unsafe {
+                    let alt_tab_down = ((GetAsyncKeyState(0x12) as u16 & 0x8000) != 0)
+                        && ((GetAsyncKeyState(0x09) as u16 & 0x8000) != 0);
+                    if alt_tab_down {
+                        println!("[Overlay Listener] Alt+Tab detected while overlay open -> hiding overlay.");
+                        hide_overlay_window_cleanly(&app_handle, false);
+                    } else if last_trigger_time.elapsed().as_millis() > 500 && !overlay_recently_shown(1200) {
+                        if !is_overlay_foreground(&app_handle) {
+                            println!("[Overlay Listener] Focus left overlay -> hiding overlay.");
+                            hide_overlay_window_cleanly(&app_handle, false);
+                        }
+                    }
+                }
+            } else if !OVERLAY_SHOULD_BE_VISIBLE.load(Ordering::SeqCst) && !OVERLAY_CREATING.load(Ordering::SeqCst) {
+                // Watchdog: if the overlay was told to hide but lagged and stayed visible on top, force-hide it again
+                stuck_check_ticks = stuck_check_ticks.wrapping_add(1);
+                if stuck_check_ticks % 10 == 0 && !overlay_recently_shown(600) && is_overlay_currently_visible(&app_handle) {
+                    println!("[Overlay Listener] Stuck visible overlay detected while should_be_visible=false -> force hiding.");
+                    hide_overlay_window_cleanly(&app_handle, false);
+                }
             }
         }
     });
@@ -4021,6 +5300,96 @@ fn start_global_overlay_shortcut_listener(app_handle: tauri::AppHandle) {
 
 #[cfg(not(target_os = "windows"))]
 fn start_global_overlay_shortcut_listener(_app_handle: tauri::AppHandle) {}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemSpecs {
+    pub os: String,
+    pub cpu_name: String,
+    pub cpu_cores: usize,
+    pub ram_gb: f64,
+    pub gpu_name: String,
+    pub vram_gb: f64,
+    pub free_storage_gb: f64,
+}
+
+#[tauri::command]
+async fn get_system_specs() -> Result<SystemSpecs, String> {
+    tokio::task::spawn_blocking(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(4);
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let ps_script = r#"
+                $os = (Get-CimInstance Win32_OperatingSystem | Select-Object -First 1).Caption;
+                $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1;
+                $cs = Get-CimInstance Win32_ComputerSystem | Select-Object -First 1;
+                $gpu = Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notmatch 'Microsoft Basic|Remote|Virtual' } | Sort-Object AdapterRAM -Descending | Select-Object -First 1;
+                if (-not $gpu) { $gpu = Get-CimInstance Win32_VideoController | Select-Object -First 1 }
+                $vramBytes = 0;
+                $regPaths = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue;
+                foreach ($rp in $regPaths) {
+                    if ($rp.'HardwareInformation.qwMemorySize' -and ($rp.DriverDesc -eq $gpu.Name -or $rp.'HardwareInformation.AdapterString' -eq $gpu.Name)) {
+                        $vramBytes = [int64]$rp.'HardwareInformation.qwMemorySize';
+                        break;
+                    }
+                }
+                if ($vramBytes -le 0 -and $regPaths) {
+                    $maxReg = ($regPaths | Where-Object { $_.'HardwareInformation.qwMemorySize' } | Measure-Object -Property 'HardwareInformation.qwMemorySize' -Maximum).Maximum;
+                    if ($maxReg) { $vramBytes = [int64]$maxReg }
+                }
+                if ($vramBytes -le 0 -and $gpu.AdapterRAM) { $vramBytes = [int64]$gpu.AdapterRAM }
+                $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'" | Select-Object -First 1;
+                [PSCustomObject]@{
+                    os = [string]$os
+                    cpuName = [string]$cpu.Name
+                    cpuCores = [int]$cpu.NumberOfLogicalProcessors
+                    ramGb = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1)
+                    gpuName = [string]$gpu.Name
+                    vramGb = if ($vramBytes -gt 0) { [math]::Round($vramBytes / 1GB, 1) } else { 0 }
+                    freeStorageGb = if ($disk.FreeSpace) { [math]::Round($disk.FreeSpace / 1GB, 1) } else { 0 }
+                } | ConvertTo-Json -Compress
+            "#;
+
+            if let Ok(out) = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+                        return Ok(SystemSpecs {
+                            os: parsed["os"].as_str().unwrap_or("Windows").trim().to_string(),
+                            cpu_name: parsed["cpuName"].as_str().unwrap_or("Unknown CPU").trim().to_string(),
+                            cpu_cores: parsed["cpuCores"].as_u64().map(|v| v as usize).unwrap_or(cores),
+                            ram_gb: parsed["ramGb"].as_f64().unwrap_or(0.0),
+                            gpu_name: parsed["gpuName"].as_str().unwrap_or("Unknown GPU").trim().to_string(),
+                            vram_gb: parsed["vramGb"].as_f64().unwrap_or(0.0),
+                            free_storage_gb: parsed["freeStorageGb"].as_f64().unwrap_or(0.0),
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(SystemSpecs {
+            os: std::env::consts::OS.to_string(),
+            cpu_name: "Unknown CPU".to_string(),
+            cpu_cores: cores,
+            ram_gb: 0.0,
+            gpu_name: "Unknown GPU".to_string(),
+            vram_gb: 0.0,
+            free_storage_gb: 0.0,
+        })
+    })
+    .await
+    .map_err(|e| format!("Failed to read system specs: {}", e))?
+}
 
 fn main() {
     #[cfg(target_os = "windows")]
@@ -4077,9 +5446,17 @@ fn main() {
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| {
+                    LAST_TRAY_MENU_OPEN_MS.store(0, Ordering::Relaxed);
                     handle_tray_menu_event(app, event.id.as_ref());
                 })
                 .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Right,
+                        ..
+                    } = event
+                    {
+                        LAST_TRAY_MENU_OPEN_MS.store(now_epoch_ms(), Ordering::Relaxed);
+                    }
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
@@ -4119,6 +5496,7 @@ fn main() {
                 if let Some(ref icon) = icon_opt {
                     let _ = window.set_icon(icon.clone());
                 }
+                show_and_focus_window(&window);
             }
 
             CLOSE_TO_TRAY.store(load_close_to_tray_from_disk(app.handle()), Ordering::Relaxed);
@@ -4126,6 +5504,60 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::DragDrop(drag_event) = event {
+                    match drag_event {
+                        tauri::DragDropEvent::Enter { .. } | tauri::DragDropEvent::Over { .. } => {
+                            let _ = window.emit("tauri-file-drag-enter", ());
+                        }
+                        tauri::DragDropEvent::Leave => {
+                            let _ = window.emit("tauri-file-drag-leave", ());
+                        }
+                        tauri::DragDropEvent::Drop { paths, .. } => {
+                            let str_paths: Vec<String> = paths
+                                .iter()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .collect();
+                            let _ = window.unminimize();
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                            let _ = window.emit("tauri-file-drop", str_paths);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let tauri::WindowEvent::Focused(false) = event {
+                if window.label() == "map-overlay" {
+                    let app = window.app_handle().clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(90));
+                        if !OVERLAY_SHOULD_BE_VISIBLE.load(Ordering::SeqCst)
+                            || OVERLAY_CREATING.load(Ordering::SeqCst)
+                            || overlay_recently_shown(400)
+                        {
+                            return;
+                        }
+                        #[cfg(target_os = "windows")]
+                        {
+                            use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+                            unsafe {
+                                let fg = GetForegroundWindow();
+                                let mut fg_pid: u32 = 0;
+                                GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+                                let main_hwnd = app
+                                    .get_webview_window("main")
+                                    .and_then(|w| w.hwnd().ok())
+                                    .map(|h| h.0 as isize);
+                                let fg_raw = fg.0 as isize;
+                                if fg_pid != std::process::id() || main_hwnd == Some(fg_raw) {
+                                    hide_overlay_window_cleanly(&app, false);
+                                }
+                            }
+                        }
+                    });
+                }
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     // If close to tray is enabled and not quitting, prevent close and hide main window
@@ -4145,6 +5577,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             launch_game_exe,
             is_game_running,
+            detect_running_library_games,
             set_folder_cover_icon,
             fetch_torrent_metadata,
             start_torrent_download,
@@ -4175,6 +5608,8 @@ fn main() {
             fetch_mapgenie_games,
             fetch_mapgenie_map,
             fetch_mapgenie_page,
+            open_mapgenie_verify_window,
+            fetch_wand_page,
             get_resource_processes,
             kill_processes,
             update_overlay_shortcut_config,
@@ -4184,6 +5619,9 @@ fn main() {
             save_overlay_size,
             open_map_overlay_cmd,
             toggle_map_overlay_cmd,
+            open_overlay_browser_webview,
+            hide_overlay_browser_webview,
+            hide_map_overlay_cmd,
             get_maps_folder,
             save_map_file,
             save_map_text_file,
@@ -4197,7 +5635,8 @@ fn main() {
             download_direct_file,
             cancel_direct_download,
             prepare_notification_image,
-            send_rich_notification
+            send_rich_notification,
+            get_system_specs
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -1,6 +1,6 @@
 "use client";
 import { isMediaOrBadDownloadUrl } from "../../lib/urlFilters";
-import { searchRomsFunArchive } from "../../lib/recompCatalog";
+import { GameRatingsChatSection } from "../social/GameRatingsChatSection";
 import React, { useState, useEffect, useMemo } from "react";
 import {
   Drawer,
@@ -10,11 +10,9 @@ import {
   Badge,
   Group,
   Stack,
-  Tabs,
   Button,
   Paper,
   Box,
-  ScrollArea,
   SimpleGrid,
   ActionIcon,
   Tooltip,
@@ -49,6 +47,7 @@ import {
   ChevronRight,
   Star,
   RotateCcw,
+  Trophy,
 } from "lucide-react";
 import { RepackPost } from "../../lib/repackTypes";
 import {
@@ -64,14 +63,19 @@ import {
   extractGameVersion,
   getRiotpixels240pUrl,
 } from "../../lib/gameLinker";
-import { openInBrowser } from "../../lib/openUrl";
+import { openInBrowser, openInSteamStore } from "../../lib/openUrl";
+import {
+  getSystemSpecs,
+  evaluateCanIRunIt,
+  SystemSpecs,
+} from "../../lib/canIRunIt";
 import { startDirectDownload, useDownloadQueueStore } from "../../lib/downloadQueueStore";
 import { ImageLightboxModal } from "../common/ImageLightboxModal";
 
 /** Extract a clean hoster display name from a URL or link name */
-function getHosterName(url: string, name?: string, isRecomp = false): string {
-  if (!isRecomp && isMediaOrBadDownloadUrl(url)) {return "";}
-  if (!isRecomp && name && name.trim()) {
+function getHosterName(url: string, name?: string): string {
+  if (isMediaOrBadDownloadUrl(url)) {return "";}
+  if (name && name.trim()) {
     const cleanName = name
       .replace(/\[\s*Use\s*(?:JDownloader2?|IDM)[^\]]*\]/gi, "")
       .replace(/\[\s*Direct\s*Link\s*\]/gi, "")
@@ -94,7 +98,6 @@ function getHosterName(url: string, name?: string, isRecomp = false): string {
     if (host.includes("github.com")) {return "GitHub";}
     if (host.includes("gitlab.com")) {return "GitLab";}
     if (host.includes("sourceforge.net")) {return "SourceForge";}
-    if (host.includes("recomplauncher.com")) {return "RecompLauncher";}
     if (host.includes("paste.fitgirl-repacks.site") || host.includes("pastefg.")) {
       return "FitGirl Pastebin";
     }
@@ -129,6 +132,54 @@ function getHosterName(url: string, name?: string, isRecomp = false): string {
   }
 }
 
+/** Achievement icon with graceful fallback to Trophy badge if Steam CDN returns 404 */
+const AchievementIcon: React.FC<{ icon?: string; icongray?: string }> = ({
+  icon,
+  icongray,
+}) => {
+  const [src, setSrc] = useState<string | null>(icon || icongray || null);
+  const [triedGray, setTriedGray] = useState(false);
+
+  if (!src) {
+    return (
+      <Box
+        w={44}
+        h={44}
+        style={{
+          flexShrink: 0,
+          borderRadius: "var(--mantine-radius-sm)",
+          background: "rgba(250, 176, 5, 0.1)",
+          border: "1px solid rgba(250, 176, 5, 0.25)",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <Trophy size={20} color="var(--mantine-color-yellow-4)" />
+      </Box>
+    );
+  }
+
+  return (
+    <Image
+      src={src}
+      w={44}
+      h={44}
+      radius="sm"
+      alt=""
+      style={{ flexShrink: 0, objectFit: "cover" }}
+      onError={() => {
+        if (!triedGray && icongray && icongray !== src) {
+          setTriedGray(true);
+          setSrc(icongray);
+        } else {
+          setSrc(null);
+        }
+      }}
+    />
+  );
+};
+
 interface RepackDetailModalProps {
   post: RepackPost | null;
   opened: boolean;
@@ -150,43 +201,16 @@ interface HosterAccordionProps {
   postTitle: string;
   postCoverUrl: string;
   postRepackSize?: string;
-  postUrl?: string; defaultOpen?: boolean; isRecomp?: boolean;
+  postUrl?: string;
 }
 
 const HosterAccordion: React.FC<HosterAccordionProps> = ({
   hoster,
   links,
   onOpenTorrentDownload: _onOpenTorrentDownload,
-  postTitle,
-  postCoverUrl,
-  postRepackSize,
-  postUrl, defaultOpen = false, isRecomp = false,
+  postUrl,
 }) => {
-  const [open, setOpen] = useState(defaultOpen);
-  const magnetDownloads = useDownloadQueueStore((s) => s.magnetDownloads);
-
-  const isDirectDownloadUrl = (u: string): boolean => {
-    try {
-      const parsed = new URL(u);
-      const p = parsed.pathname.toLowerCase();
-      return p.includes("/releases/download/") || /\.(zip|7z|rar|tar\.gz|tar\.xz|exe|msi|appimage|dmg|deb|pkg|iso)$/i.test(p);
-    } catch {
-      return false;
-    }
-  };
-
-  const handleDirectDownload = (url: string) => {
-    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
-      openInBrowser(url);
-      return;
-    }
-    void startDirectDownload({
-      title: postTitle,
-      url,
-      size: postRepackSize,
-      coverUrl: postCoverUrl,
-    });
-  };
+  const [open, setOpen] = useState(false);
   const isMultiPart = links.length > 1;
   const isMegaDb =
     hoster.toUpperCase() === "MEGADB" ||
@@ -252,33 +276,20 @@ const HosterAccordion: React.FC<HosterAccordionProps> = ({
                 ? (link.sourceUrl || postUrl)
                 : link.url;
 
-            const isDirectFile = isRecomp && !!targetUrl && isDirectDownloadUrl(targetUrl);
-            const queuedDirect = isDirectFile
-              ? magnetDownloads.find((d) => d.kind === "direct" && d.directUrl === targetUrl)
-              : undefined;
-            const isDownloading = queuedDirect?.status === "downloading";
-            const isCompleted = queuedDirect?.status === "completed";
-
             return (
               <Group key={lIdx} gap={4} wrap="nowrap">
                 <Button
-                  onClick={() => isDirectFile && targetUrl ? handleDirectDownload(targetUrl) : openInBrowser(targetUrl)}
+                  onClick={() => openInBrowser(targetUrl)}
                   variant="light"
-                  color={isCompleted ? "teal" : isDirectFile ? "violet" : isMegaDbLink ? "teal" : "blue"}
+                  color={isMegaDbLink ? "teal" : "blue"}
                   size="xs"
                   radius="md"
                   justify="space-between"
-                  rightSection={isDirectFile ? <Download size={12} /> : <ExternalLink size={12} />}
+                  rightSection={<ExternalLink size={12} />}
                   style={{ flex: 1, cursor: "pointer", minWidth: 0 }}
                 >
                   <Text size="xs" truncate style={{ maxWidth: "100%" }}>
-                    {isCompleted
-                      ? `Downloaded (in Downloads): ${link.name}`
-                      : isDownloading
-                        ? `Downloading in Downloads (${queuedDirect.progress.toFixed(0)}%): ${link.name}`
-                        : isMegaDbLink
-                          ? `${link.name} (via SteamRIP)`
-                          : link.name}
+                    {isMegaDbLink ? `${link.name} (via SteamRIP)` : link.name}
                   </Text>
                 </Button>
 
@@ -407,33 +418,86 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
     }
   }, [post]);
 
-  const [romsFunLinks, setRomsFunLinks] = useState<{ name: string; url: string }[] | null>(null);
+  const [mirrorsOpen, setMirrorsOpen] = useState(false);
+  const [showAllTags, setShowAllTags] = useState(false);
+  const [systemSpecs, setSystemSpecs] = useState<SystemSpecs | null>(null);
+  const [fetchedReqs, setFetchedReqs] = useState<{
+    minimum: string;
+    recommended: string;
+  } | null>(null);
+  const mirrorsSectionRef = React.useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    setRomsFunLinks(null);
-    if (!opened || !post || post.source !== "recomp") {return;}
+    if (!opened) return;
+    getSystemSpecs().then(setSystemSpecs).catch(() => {});
+  }, [opened]);
+
+  // On-demand Steam requirements fetch if DB record has steamId but missing systemRequirements
+  useEffect(() => {
+    setFetchedReqs(null);
+    if (!opened || !post?.steamId) return;
+    const existing = post.systemRequirements;
+    if (existing && (existing.minimum || existing.recommended)) return;
+
     let cancelled = false;
-    searchRomsFunArchive(post.title, post.originalSize).then((links) => {
-      if (!cancelled && links.length > 0) {
-        setRomsFunLinks(links);
+    (async () => {
+      try {
+        const url = `https://store.steampowered.com/api/appdetails?appids=${post.steamId}&l=english`;
+        let res: Response;
+        if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+          const { fetch: tauriFetch } = await import("@tauri-apps/plugin-http");
+          res = await tauriFetch(url);
+        } else {
+          res = await fetch(url);
+        }
+        if (!res.ok) return;
+        const data = await res.json();
+        const pcReq = data?.[post.steamId!]?.data?.pc_requirements;
+        if (!pcReq || Array.isArray(pcReq)) return;
+        const cleanHtml = (html: string) =>
+          html
+            .replace(/<br\s*\/?>/gi, "\n")
+            .replace(/<\/(?:p|li|div|h[1-6])>/gi, "\n")
+            .replace(/<\/?[^>]+(>|$)/g, "")
+            .replace(/[ \t]+\n/g, "\n")
+            .replace(/\n{3,}/g, "\n\n")
+            .trim();
+        const parsed = {
+          minimum: pcReq.minimum ? cleanHtml(pcReq.minimum) : "",
+          recommended: pcReq.recommended ? cleanHtml(pcReq.recommended) : "",
+        };
+        if (!cancelled && (parsed.minimum || parsed.recommended)) {
+          setFetchedReqs(parsed);
+        }
+      } catch {
+        // ignore network errors
       }
-    });
+    })();
+
     return () => {
       cancelled = true;
     };
-  }, [opened, post]);
+  }, [opened, post?.steamId, post?.systemRequirements]);
 
-  const effectiveMirrorGroups = useMemo(() => {
-    const groups = post?.mirrorGroups ?? [];
-    if (!romsFunLinks || romsFunLinks.length === 0) {return groups;}
-    const hasArchiveGroup = groups.some((g) => g.category === "ROM / ISO Archive");
-    if (hasArchiveGroup) {
-      return groups.map((g) =>
-        g.category === "ROM / ISO Archive" ? { ...g, links: romsFunLinks } : g,
-      );
+  const effectiveRequirements = useMemo(() => {
+    if (
+      post?.systemRequirements &&
+      (post.systemRequirements.minimum || post.systemRequirements.recommended)
+    ) {
+      return post.systemRequirements;
     }
-    return [...groups, { category: "ROM / ISO Archive", links: romsFunLinks }];
-  }, [post?.mirrorGroups, romsFunLinks]);
+    return fetchedReqs;
+  }, [post?.systemRequirements, fetchedReqs]);
+
+  const canIRunResult = useMemo(
+    () =>
+      systemSpecs && effectiveRequirements
+        ? evaluateCanIRunIt(systemSpecs, effectiveRequirements)
+        : null,
+    [systemSpecs, effectiveRequirements],
+  );
+
+  const effectiveMirrorGroups = post?.mirrorGroups ?? [];
 
   if (!post) {return null;}
 
@@ -472,21 +536,46 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
   const mainMagnetUrl =
     allMagnetLinks.length > 0 ? allMagnetLinks[0].url : null;
 
+  const heroBackdrop =
+    post.screenshots?.[0] ||
+    post.coverUrl ||
+    "https://placehold.co/1000x500/141517/3b82f6?text=FitGirl+Repack";
+  const displayVersion =
+    post.currentVersion || extractGameVersion(post.title, post.description);
+  const accentColor = post.source === "steamrip" ? "cyan" : "blue";
+
+  const formatDisplayDate = (raw?: string | null) => {
+    if (!raw) return "";
+    if (!raw.includes("T")) return raw;
+    try {
+      const d = new Date(raw);
+      return isNaN(d.getTime())
+        ? raw
+        : d.toLocaleDateString("en-US", {
+            year: "numeric",
+            month: "short",
+            day: "numeric",
+          });
+    } catch {
+      return raw;
+    }
+  };
+
   return (
     <>
       <Drawer
         opened={opened}
         onClose={onClose}
         position="right"
-        size="min(860px, 92vw)"
+        size="min(900px, 94vw)"
         padding={0}
         withCloseButton
-        overlayProps={{ backgroundOpacity: 0.45, blur: 4 }}
+        overlayProps={{ backgroundOpacity: 0.55, blur: 6 }}
         styles={{
           content: {
             backgroundColor: "var(--mantine-color-body)",
             borderLeft: "1px solid var(--mantine-color-default-border)",
-            boxShadow: "-12px 0 40px rgba(0, 0, 0, 0.5)",
+            boxShadow: "-16px 0 48px rgba(0, 0, 0, 0.55)",
             overflow: "hidden",
             color: "var(--mantine-color-text)",
           },
@@ -498,37 +587,52 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
           header: {
             backgroundColor: "transparent",
             position: "absolute",
-            right: 12,
-            top: 12,
+            right: 14,
+            top: 14,
             zIndex: 20,
           },
           close: {
-            color: "var(--mantine-color-dark-2)",
-            backgroundColor: "rgba(0, 0, 0, 0.6)",
-            backdropFilter: "blur(6px)",
+            color: "var(--mantine-color-gray-2)",
+            backgroundColor: "rgba(10, 12, 16, 0.65)",
+            backdropFilter: "blur(8px)",
+            border: "1px solid rgba(255, 255, 255, 0.12)",
             borderRadius: "50%",
             transition: "all 150ms ease",
           },
         }}
       >
         <Box style={{ position: "relative" }}>
-          {/* Header Banner / Cover Hero */}
+          {/* Cinematic Hero Banner */}
           <Box
-            h={250}
             style={{
-              backgroundImage: `linear-gradient(180deg, rgba(11, 12, 16, 0.3) 0%, rgba(20, 21, 26, 0.95) 75%, var(--mantine-color-dark-7) 100%), url(${
-                post.coverUrl ||
-                "https://placehold.co/1000x500/141517/3b82f6?text=FitGirl+Repack"
-              })`,
-              backgroundSize: "cover",
-              backgroundPosition: "center top",
-              display: "flex",
-              alignItems: "flex-end",
-              padding: "20px 24px 16px 24px",
               position: "relative",
+              overflow: "hidden",
+              borderBottom: "1px solid var(--mantine-color-default-border)",
             }}
           >
-            {/* Accent Line */}
+            {/* Atmospheric Backdrop */}
+            <Box
+              style={{
+                position: "absolute",
+                inset: 0,
+                backgroundImage: `url(${heroBackdrop})`,
+                backgroundSize: "cover",
+                backgroundPosition: "center",
+                filter: "blur(10px) saturate(1.15)",
+                transform: "scale(1.08)",
+                opacity: 0.35,
+              }}
+            />
+            <Box
+              style={{
+                position: "absolute",
+                inset: 0,
+                background:
+                  "linear-gradient(180deg, rgba(11, 13, 18, 0.45) 0%, rgba(15, 17, 23, 0.88) 65%, var(--mantine-color-body) 100%)",
+              }}
+            />
+
+            {/* Top Accent Bar */}
             <Box
               style={{
                 position: "absolute",
@@ -536,34 +640,29 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
                 left: 0,
                 right: 0,
                 height: "3px",
-                backgroundColor: "var(--mantine-color-blue-6)",
+                background: `var(--mantine-color-${accentColor}-6)`,
+                zIndex: 2,
               }}
             />
 
-            <Group
-              justify="space-between"
-              align="flex-end"
-              w="100%"
-              wrap="nowrap"
+            <Stack
               gap="md"
+              p="lg"
+              pt={28}
+              style={{ position: "relative", zIndex: 1 }}
             >
-              <Group
-                gap="lg"
-                wrap="nowrap"
-                align="flex-end"
-                style={{ minWidth: 0 }}
-              >
-                {/* Poster Artwork */}
+              {/* Top Row: Cover + Title & Metadata */}
+              <Group gap="lg" align="flex-start" wrap="nowrap">
                 <Box style={{ position: "relative", flexShrink: 0 }}>
                   <Image
                     src={post.coverUrl}
-                    w={115}
-                    h={150}
+                    w={120}
+                    h={162}
                     radius="md"
-                    fallbackSrc="https://placehold.co/115x150/141517/3b82f6?text=No+Cover"
+                    fallbackSrc="https://placehold.co/120x162/141517/3b82f6?text=No+Cover"
                     style={{
-                      border: "2px solid var(--mantine-color-blue-6)",
-                      boxShadow: "0 6px 20px rgba(0, 0, 0, 0.6)",
+                      border: `2px solid var(--mantine-color-${accentColor}-6)`,
+                      boxShadow: "0 10px 28px rgba(0, 0, 0, 0.65)",
                       objectFit: "cover",
                     }}
                   />
@@ -571,12 +670,12 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
                     <Badge
                       size="xs"
                       variant="filled"
-                      color={post.source === "recomp" ? "violet" : post.source === "steamrip" ? "cyan" : "blue"}
+                      color="teal"
                       style={{
                         position: "absolute",
                         top: -8,
                         right: -8,
-                        boxShadow: "0 2px 8px rgba(0, 0, 0, 0.5)",
+                        boxShadow: "0 2px 8px rgba(0, 0, 0, 0.55)",
                         fontWeight: 700,
                       }}
                     >
@@ -585,12 +684,12 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
                   )}
                 </Box>
 
-                {/* Main Details */}
-                <Stack gap={6} style={{ minWidth: 0, flex: 1 }}>
-                  <Group gap="xs" wrap="wrap">
+                <Stack gap={8} style={{ minWidth: 0, flex: 1, paddingRight: 28 }}>
+                  {/* Source / Date / Rating / Release Type Pills */}
+                  <Group gap={6} wrap="wrap">
                     <Badge
                       variant="filled"
-                      color={post.source === "recomp" ? "violet" : post.source === "steamrip" ? "cyan" : "blue"}
+                      color={accentColor}
                       size="sm"
                       leftSection={<Zap size={11} />}
                       style={{
@@ -598,10 +697,25 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
                         letterSpacing: "0.5px",
                       }}
                     >
-                      {post.source === "recomp" ? "Recomp" : post.source === "steamrip" ? "SteamRip" : "FITGIRL REPACK"}
-
-
+                      {post.source === "steamrip" ? "SteamRip" : "FitGirl Repack"}
                     </Badge>
+
+                    {post.releaseType && (
+                      <Badge variant="light" color="violet" size="sm">
+                        {post.releaseType}
+                      </Badge>
+                    )}
+
+                    {typeof post.igdbRating === "number" && (
+                      <Badge
+                        variant="light"
+                        color="yellow"
+                        size="sm"
+                        leftSection={<Star size={11} />}
+                      >
+                        IGDB {post.igdbRating}/100
+                      </Badge>
+                    )}
 
                     {post.date && (
                       <Badge
@@ -610,42 +724,29 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
                         size="sm"
                         leftSection={<Calendar size={11} />}
                       >
-                        {(() => {
-                          if (!post.date.includes("T")) {return post.date;}
-                          try {
-                            const d = new Date(post.date);
-                            return isNaN(d.getTime())
-                              ? post.date
-                              : d.toLocaleDateString("en-UK", {
-                                  year: "numeric",
-                                  month: "numeric",
-                                  day: "numeric",
-                                });
-                          } catch (_) {
-                            return post.date;
-                          }
-                        })()}
+                        {formatDisplayDate(post.date)}
                       </Badge>
                     )}
                   </Group>
 
                   <Title
-                    order={3}
+                    order={2}
                     c="white"
                     className="heading-font"
                     style={{
-                      lineHeight: 1.25,
-                      fontSize: "1.35rem",
+                      lineHeight: 1.2,
+                      fontSize: "1.5rem",
+                      letterSpacing: "-0.01em",
                     }}
-                    lineClamp={2}
                   >
                     {cleanGameTitle(post.title)}
                   </Title>
 
-                  <Group gap="xs" wrap="wrap" mt={2}>
-                    {extractGameVersion(post.title, post.description) && (
+                  {/* Version & Size Metrics */}
+                  <Group gap={6} wrap="wrap" mt={2}>
+                    {displayVersion && (
                       <Badge variant="light" color="teal" size="sm">
-                        {extractGameVersion(post.title, post.description)}
+                        {displayVersion}
                       </Badge>
                     )}
 
@@ -658,7 +759,7 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
                       Repack: {post.repackSize}
                     </Badge>
 
-                    {post.originalSize && (
+                    {post.originalSize && post.originalSize !== "N/A" && (
                       <Badge variant="outline" color="gray" size="sm">
                         Original: {post.originalSize}
                       </Badge>
@@ -671,17 +772,16 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
                         size="sm"
                         leftSection={<Percent size={11} />}
                       >
-                        Saved {savingsPercent}% Data
+                        Saved {savingsPercent}%
                       </Badge>
                     )}
                   </Group>
                 </Stack>
               </Group>
 
-              {/* Action Buttons */}
-              <Stack gap="xs" style={{ flexShrink: 0 }} align="flex-end">
-                <Group gap="xs">
-                  {/* In-App Torrent Download Button */}
+              {/* Action Bar */}
+              <Group justify="space-between" align="center" wrap="wrap" gap="xs">
+                <Group gap="xs" wrap="wrap">
                   {mainMagnetUrl && (
                     <Tooltip
                       label="Download Torrent Magnet (In-App)"
@@ -707,8 +807,7 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
                         style={{
                           cursor: "pointer",
                           fontWeight: 700,
-                          boxShadow: "0 2px 10px rgba(34, 139, 230, 0.35)",
-                          transition: "all 150ms ease",
+                          boxShadow: "0 2px 12px rgba(34, 139, 230, 0.35)",
                         }}
                       >
                         Download
@@ -716,40 +815,31 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
                     </Tooltip>
                   )}
 
-                  {/* Favorite Star Button */}
-                  <Tooltip
-                    label={isFavorite ? "Remove from Favorites" : "Add to Favorites"}
-                    position="top"
-                    withArrow
+                  <Button
+                    variant="light"
+                    color={accentColor}
+                    size="xs"
+                    radius="md"
+                    leftSection={<Download size={14} />}
+                    onClick={() => {
+                      setMirrorsOpen(true);
+                      setTimeout(() => {
+                        mirrorsSectionRef.current?.scrollIntoView({
+                          behavior: "smooth",
+                          block: "start",
+                        });
+                      }, 50);
+                    }}
+                    style={{ cursor: "pointer", fontWeight: 600 }}
                   >
-                    <ActionIcon
-                      variant={isFavorite ? "filled" : "outline"}
-                      color={isFavorite ? "yellow" : "gray"}
-                      size={28}
-                      radius="md"
-                      style={{
-                        backgroundColor: isFavorite ? "#fcc419" : undefined,
-                        color: isFavorite ? "#000" : undefined,
-                        boxShadow: isFavorite
-                          ? "0 0 10px rgba(252, 196, 25, 0.4)"
-                          : undefined,
-                        transition: "all 150ms ease",
-                      }}
-                      onClick={handleToggleFavorite}
-                    >
-                      <Star
-                        size={15}
-                        fill={isFavorite ? "#000" : "none"}
-                        strokeWidth={2.2}
-                      />
-                    </ActionIcon>
-                  </Tooltip>
+                    Download Links ({effectiveMirrorGroups.reduce((acc, g) => acc + g.links.length, 0)})
+                  </Button>
 
                   {/* Status Dropdown Menu */}
                   <Menu
                     shadow="md"
                     width={185}
-                    position="bottom-end"
+                    position="bottom-start"
                     withinPortal
                     radius="md"
                   >
@@ -758,7 +848,7 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
                         variant={
                           isInstalled || isCompleted || isWishlisted
                             ? "filled"
-                            : "outline"
+                            : "default"
                         }
                         color={
                           isInstalled
@@ -783,11 +873,7 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
                           )
                         }
                         rightSection={<ChevronDown size={12} />}
-                        style={{
-                          cursor: "pointer",
-                          transition: "all 150ms ease",
-                          fontWeight: 600,
-                        }}
+                        style={{ cursor: "pointer", fontWeight: 600 }}
                       >
                         {isInstalled
                           ? "Installed"
@@ -856,25 +942,65 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
                   </Menu>
 
                   <Button
-                    variant={post.isRead ? "light" : "filled"}
-                    color={post.isRead ? "gray" : "blue"}
+                    variant={post.isRead ? "light" : "default"}
+                    color={post.isRead ? "teal" : "gray"}
                     size="xs"
                     radius="md"
                     leftSection={
                       post.isRead ? (
-                        <CheckCircle2 size={15} />
+                        <CheckCircle2 size={14} />
                       ) : (
-                        <Circle size={15} />
+                        <Circle size={14} />
                       )
                     }
                     onClick={() => onToggleRead(post.id, post.date)}
-                    style={{
-                      cursor: "pointer",
-                      transition: "all 150ms ease",
-                    }}
+                    style={{ cursor: "pointer" }}
                   >
-                    {post.isRead ? "Marked Read" : "Mark as Read"}
+                    {post.isRead ? "Read" : "Mark Read"}
                   </Button>
+                </Group>
+
+                <Group gap="xs">
+                  <Tooltip
+                    label={
+                      isFavorite ? "Remove from Favorites" : "Add to Favorites"
+                    }
+                    position="top"
+                    withArrow
+                  >
+                    <ActionIcon
+                      variant={isFavorite ? "filled" : "default"}
+                      color={isFavorite ? "yellow" : "gray"}
+                      size={30}
+                      radius="md"
+                      style={{
+                        backgroundColor: isFavorite ? "#fcc419" : undefined,
+                        color: isFavorite ? "#000" : undefined,
+                      }}
+                      onClick={handleToggleFavorite}
+                    >
+                      <Star
+                        size={15}
+                        fill={isFavorite ? "#000" : "none"}
+                        strokeWidth={2.2}
+                      />
+                    </ActionIcon>
+                  </Tooltip>
+
+                  {post.steamId && (
+                    <Tooltip label="Open on Steam Store" position="top" withArrow>
+                      <Button
+                        variant="default"
+                        size="xs"
+                        radius="md"
+                        rightSection={<ExternalLink size={12} />}
+                        onClick={() => openInSteamStore(post.steamId)}
+                        style={{ cursor: "pointer" }}
+                      >
+                        Steam
+                      </Button>
+                    </Tooltip>
+                  )}
 
                   <Tooltip
                     label={
@@ -887,7 +1013,7 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
                   >
                     <ActionIcon
                       onClick={() => openInBrowser(post.url)}
-                      size="md"
+                      size={30}
                       variant="default"
                       radius="md"
                       aria-label={
@@ -895,89 +1021,713 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
                           ? "Open on SteamRip Website"
                           : "Open on FitGirl Website"
                       }
-                      style={{
-                        cursor: "pointer",
-                      }}
+                      style={{ cursor: "pointer" }}
                     >
-                      <ExternalLink size={16} />
+                      <ExternalLink size={15} />
                     </ActionIcon>
                   </Tooltip>
                 </Group>
-              </Stack>
-            </Group>
+              </Group>
+            </Stack>
           </Box>
 
-          {/* Modal Body & Navigation Tabs */}
-          <Box p="md" bg="var(--mantine-color-body)">
-            <Tabs defaultValue="links" color="blue" variant="outline">
-              <Tabs.List
-                mb="md"
-                style={{
-                  borderColor: "var(--mantine-color-default-border)",
-                  gap: "4px",
-                }}
-              >
-                <Tabs.Tab
-                  value="links"
-                  leftSection={<Download size={15} />}
-                  className="heading-font"
-                  style={{ fontWeight: 600, cursor: "pointer" }}
+          {/* Modal Body: Single-Page All-Info Layout */}
+          <Box p="lg" bg="var(--mantine-color-body)">
+            <Stack gap="xl">
+              {/* SECTION 5: Game Info & Specs */}
+              <Box>
+                <Group gap="xs" mb="sm">
+                  <HardDrive size={16} color={`var(--mantine-color-${accentColor}-4)`} />
+                  <Title order={5} className="heading-font">
+                    Game Info &amp; Specs
+                  </Title>
+                </Group>
+                <Stack gap="md">
+                    {/* Support Game Developer on Steam */}
+                    {post.steamId && (
+                      <Paper
+                        p="sm"
+                        radius="md"
+                        style={{
+                          background: "rgba(34, 139, 230, 0.08)",
+                          border: "1px solid rgba(34, 139, 230, 0.3)",
+                        }}
+                      >
+                        <Group justify="space-between" align="center" wrap="wrap" gap="sm">
+                          <Stack gap={2}>
+                            <Text size="xs" fw={700} c="blue.3">
+                              Support the Game Developer
+                            </Text>
+                            <Text size="xs" c="dimmed">
+                              Enjoying this game? Support the developers by purchasing it on Steam.
+                            </Text>
+                          </Stack>
+                          <Button
+                            size="xs"
+                            radius="md"
+                            variant="filled"
+                            color="blue"
+                            rightSection={<ExternalLink size={13} />}
+                            onClick={() => openInSteamStore(post.steamId)}
+                            style={{ cursor: "pointer", fontWeight: 600 }}
+                          >
+                            Open Steam Store
+                          </Button>
+                        </Group>
+                      </Paper>
+                    )}
+
+                    {/* Genres, Tags, Companies, Languages */}
+                    {(post.companies || post.languages || post.genres.length > 0 || (post.tags && post.tags.length > 0)) && (
+                      <Paper
+                        p="md"
+                        bg="var(--mantine-color-default)"
+                        radius="md"
+                        style={{
+                          border: "1px solid var(--mantine-color-default-border)",
+                        }}
+                      >
+                        <Stack gap="xs">
+                          {post.companies && (
+                            <Group gap="xs" align="flex-start">
+                              <Globe
+                                size={14}
+                                color="var(--mantine-color-blue-4)"
+                                style={{ marginTop: 2 }}
+                              />
+                              <Text size="xs" c="dimmed">
+                                <Text span fw={700} c="var(--mantine-color-text)">
+                                  Companies / Developers:
+                                </Text>{" "}
+                                {post.companies}
+                              </Text>
+                            </Group>
+                          )}
+
+                          {post.languages && (
+                            <Group gap="xs" align="flex-start">
+                              <Tag
+                                size={14}
+                                color="var(--mantine-color-blue-4)"
+                                style={{ marginTop: 2 }}
+                              />
+                              <Text size="xs" c="dimmed">
+                                <Text span fw={700} c="var(--mantine-color-text)">
+                                  Languages Supported:
+                                </Text>{" "}
+                                {post.languages}
+                              </Text>
+                            </Group>
+                          )}
+
+                          {post.genres.length > 0 && (
+                            <Stack gap={6} mt={2}>
+                              <Text size="10px" tt="uppercase" fw={700} c="dimmed">
+                                Genres
+                              </Text>
+                              <Group gap={6} wrap="wrap">
+                                {post.genres.map((g, i) => (
+                                  <Badge
+                                    key={i}
+                                    size="sm"
+                                    radius="sm"
+                                    variant="light"
+                                    color={accentColor}
+                                    tt="none"
+                                    fw={600}
+                                  >
+                                    {g}
+                                  </Badge>
+                                ))}
+                              </Group>
+                            </Stack>
+                          )}
+
+                          {post.tags && post.tags.length > 0 && (() => {
+                            const formatTag = (raw: string) =>
+                              raw
+                                .trim()
+                                .replace(/\b\w/g, (c) => c.toUpperCase());
+                            const sortedTags = [...post.tags].sort((a, b) => {
+                              const aLong = a.length > 26 ? 1 : 0;
+                              const bLong = b.length > 26 ? 1 : 0;
+                              return aLong - bLong;
+                            });
+                            const visibleTags = showAllTags
+                              ? sortedTags
+                              : sortedTags.slice(0, 8);
+                            const hiddenCount = sortedTags.length - 8;
+
+                            return (
+                              <Stack gap={6} mt={4}>
+                                <Text size="10px" tt="uppercase" fw={700} c="dimmed">
+                                  Tags
+                                </Text>
+                                <Group gap={6} wrap="wrap">
+                                  {visibleTags.map((t, i) => (
+                                    <Badge
+                                      key={i}
+                                      size="sm"
+                                      radius="sm"
+                                      variant="default"
+                                      tt="none"
+                                      fw={500}
+                                      style={{
+                                        backgroundColor: "rgba(255, 255, 255, 0.03)",
+                                        borderColor: "var(--mantine-color-default-border)",
+                                        color: "var(--mantine-color-gray-3)",
+                                      }}
+                                    >
+                                      <Text span c="dimmed" mr={4} size="xs">
+                                        #
+                                      </Text>
+                                      {formatTag(t)}
+                                    </Badge>
+                                  ))}
+                                  {hiddenCount > 0 && (
+                                    <UnstyledButton
+                                      onClick={() => setShowAllTags((v) => !v)}
+                                      style={{
+                                        padding: "2px 8px",
+                                        borderRadius: "var(--mantine-radius-sm)",
+                                        border: "1px dashed var(--mantine-color-default-border)",
+                                        fontSize: "11px",
+                                        fontWeight: 600,
+                                        color: `var(--mantine-color-${accentColor}-4)`,
+                                        cursor: "pointer",
+                                      }}
+                                    >
+                                      {showAllTags ? "Show less" : `+${hiddenCount} more`}
+                                    </UnstyledButton>
+                                  )}
+                                </Group>
+                              </Stack>
+                            );
+                          })()}
+                        </Stack>
+                      </Paper>
+                    )}
+
+                    {/* Game Description */}
+                    <Paper
+                      p="md"
+                      bg="var(--mantine-color-default)"
+                      radius="md"
+                      style={{
+                        border: "1px solid var(--mantine-color-default-border)",
+                      }}
+                    >
+                      <Title
+                        order={5}
+                        c={`${accentColor}.4`}
+                        mb="xs"
+                        className="heading-font"
+                      >
+                        Overview
+                      </Title>
+                      <Text
+                        size="xs"
+                        c="var(--mantine-color-text)"
+                        style={{
+                          whiteSpace: "pre-line",
+                          lineHeight: 1.55,
+                          opacity: 0.9,
+                        }}
+                      >
+                        {post.description ||
+                          "No detailed description provided for this repack."}
+                      </Text>
+                    </Paper>
+
+                    {/* Game Features */}
+                    {post.gameFeatures && post.gameFeatures.length > 0 && (
+                      <Paper
+                        p="md"
+                        bg="var(--mantine-color-default)"
+                        radius="md"
+                        style={{
+                          border: "1px solid var(--mantine-color-default-border)",
+                        }}
+                      >
+                        <Title
+                          order={5}
+                          c={`${accentColor}.4`}
+                          mb="xs"
+                          className="heading-font"
+                        >
+                          Game Features
+                        </Title>
+                        <Stack gap={6}>
+                          {post.gameFeatures.map((feat, idx) => (
+                            <Group key={idx} gap={8} align="flex-start" wrap="nowrap">
+                              <Sparkles
+                                size={13}
+                                color="var(--mantine-color-teal-4)"
+                                style={{ marginTop: 3, flexShrink: 0 }}
+                              />
+                              <Text size="xs" c="var(--mantine-color-text)" style={{ lineHeight: 1.45, opacity: 0.9 }}>
+                                {feat}
+                              </Text>
+                            </Group>
+                          ))}
+                        </Stack>
+                      </Paper>
+                    )}
+
+                    {/* System Requirements */}
+                    <Box>
+                      <Group justify="space-between" align="center" mb="xs" wrap="wrap" gap="xs">
+                        <Group gap="xs">
+                          <HardDrive size={15} color="var(--mantine-color-teal-4)" />
+                          <Title order={6} tt="uppercase" c="dimmed">
+                            System Requirements
+                          </Title>
+                        </Group>
+                        {canIRunResult && canIRunResult.overall !== "unknown" && (
+                          <Badge
+                            size="sm"
+                            variant="light"
+                            color={
+                              canIRunResult.overall === "recommended"
+                                ? "teal"
+                                : canIRunResult.overall === "minimum"
+                                  ? "yellow"
+                                  : "red"
+                            }
+                            leftSection={
+                              canIRunResult.overall === "below" ? (
+                                <Circle size={10} />
+                              ) : (
+                                <CheckCircle2 size={12} />
+                              )
+                            }
+                          >
+                            {canIRunResult.overall === "recommended"
+                              ? "Can Run: Meets Recommended"
+                              : canIRunResult.overall === "minimum"
+                                ? "Can Run: Meets Minimum"
+                                : "Below Minimum Specs"}
+                          </Badge>
+                        )}
+                      </Group>
+
+                      {canIRunResult && canIRunResult.checks.length > 0 && (
+                        <Paper
+                          p="sm"
+                          mb="sm"
+                          bg="var(--mantine-color-default)"
+                          radius="md"
+                          style={{
+                            border: `1px solid ${
+                              canIRunResult.overall === "recommended"
+                                ? "rgba(18, 184, 134, 0.35)"
+                                : canIRunResult.overall === "minimum"
+                                  ? "rgba(250, 176, 5, 0.35)"
+                                  : canIRunResult.overall === "below"
+                                    ? "rgba(250, 82, 82, 0.35)"
+                                    : "var(--mantine-color-default-border)"
+                            }`,
+                          }}
+                        >
+                          <Stack gap={6}>
+                            <Text size="10px" tt="uppercase" fw={700} c="dimmed">
+                              Can I Run It? (Your PC vs Game Specs)
+                            </Text>
+                            {canIRunResult.checks.map((item) => (
+                              <Group
+                                key={item.label}
+                                justify="space-between"
+                                align="center"
+                                wrap="wrap"
+                                gap="xs"
+                                style={{
+                                  padding: "4px 8px",
+                                  borderRadius: "var(--mantine-radius-sm)",
+                                  backgroundColor: "rgba(255, 255, 255, 0.02)",
+                                }}
+                              >
+                                <Group gap={8} wrap="nowrap" style={{ minWidth: 0 }}>
+                                  <Badge
+                                    size="xs"
+                                    variant="dot"
+                                    color={
+                                      item.status === "pass_rec"
+                                        ? "teal"
+                                        : item.status === "pass_min"
+                                          ? "yellow"
+                                          : item.status === "fail"
+                                            ? "red"
+                                            : "gray"
+                                    }
+                                    style={{ flexShrink: 0 }}
+                                  >
+                                    {item.label}
+                                  </Badge>
+                                  <Text size="xs" fw={600} lineClamp={1}>
+                                    {item.yourSpec}
+                                  </Text>
+                                </Group>
+                                {(item.minSpec || item.recSpec) && (
+                                  <Text size="11px" c="dimmed" lineClamp={1}>
+                                    {item.minSpec ? `Min: ${item.minSpec}` : ""}
+                                    {item.minSpec && item.recSpec ? " · " : ""}
+                                    {item.recSpec ? `Rec: ${item.recSpec}` : ""}
+                                  </Text>
+                                )}
+                              </Group>
+                            ))}
+                          </Stack>
+                        </Paper>
+                      )}
+                      {effectiveRequirements &&
+                      (effectiveRequirements.minimum ||
+                        effectiveRequirements.recommended) ? (
+                        <SimpleGrid
+                          cols={{
+                            base: 1,
+                            sm:
+                              effectiveRequirements.minimum &&
+                              effectiveRequirements.recommended
+                                ? 2
+                                : 1,
+                          }}
+                          spacing="sm"
+                        >
+                          {effectiveRequirements.minimum && (
+                            <Paper
+                              p="md"
+                              bg="var(--mantine-color-default)"
+                              radius="md"
+                              style={{
+                                border: "1px solid var(--mantine-color-default-border)",
+                              }}
+                            >
+                              <Title order={6} c="dimmed" mb="xs" tt="uppercase">
+                                Minimum
+                              </Title>
+                              <Text
+                                size="xs"
+                                style={{
+                                  whiteSpace: "pre-line",
+                                  lineHeight: 1.5,
+                                  opacity: 0.9,
+                                }}
+                              >
+                                {effectiveRequirements.minimum}
+                              </Text>
+                            </Paper>
+                          )}
+                          {effectiveRequirements.recommended && (
+                            <Paper
+                              p="md"
+                              bg="var(--mantine-color-default)"
+                              radius="md"
+                              style={{
+                                border: "1px solid var(--mantine-color-default-border)",
+                              }}
+                            >
+                              <Title order={6} c="teal.4" mb="xs" tt="uppercase">
+                                Recommended
+                              </Title>
+                              <Text
+                                size="xs"
+                                style={{
+                                  whiteSpace: "pre-line",
+                                  lineHeight: 1.5,
+                                  opacity: 0.9,
+                                }}
+                              >
+                                {effectiveRequirements.recommended}
+                              </Text>
+                            </Paper>
+                          )}
+                        </SimpleGrid>
+                      ) : (
+                        <Paper
+                          p="md"
+                          bg="var(--mantine-color-default)"
+                          radius="md"
+                          style={{
+                            border: "1px dashed var(--mantine-color-default-border)",
+                          }}
+                        >
+                          <Text size="xs" c="dimmed">
+                            System requirements are not available for this release yet.
+                          </Text>
+                        </Paper>
+                      )}
+                    </Box>
+                  </Stack>
+              </Box>
+
+              {/* SECTION 3: Screenshots Gallery */}
+              {post.screenshots.length > 0 && (
+                <Box>
+                  <Group gap="xs" mb="sm">
+                    <ImageIcon size={16} color={`var(--mantine-color-${accentColor}-4)`} />
+                    <Title order={5} className="heading-font">
+                      Screenshots
+                    </Title>
+                    <Badge size="xs" variant="light" color={accentColor}>
+                      {post.screenshots.length}
+                    </Badge>
+                  </Group>
+                  <Box>
+                  {(() => {
+                    const allScreenshots = post.screenshots || [];
+                    const gifScreenshots = allScreenshots.filter(
+                      (s) => s && /\.gif(?:\?.*)?$/i.test(s),
+                    );
+                    const staticScreenshots = allScreenshots.filter(
+                      (s) => s && !/\.gif(?:\?.*)?$/i.test(s),
+                    );
+                    const sortedScreenshots = [
+                      ...gifScreenshots,
+                      ...staticScreenshots,
+                    ];
+
+                    return (
+                      <SimpleGrid
+                        cols={{ base: 2, sm: 3 }}
+                        spacing="sm"
+                        pr="xs"
+                      >
+                        {sortedScreenshots.map((src, idx) => {
+                          const isGif = /\.gif(?:\?.*)?$/i.test(src);
+                          const thumbUrl = getRiotpixels240pUrl(src);
+                          return (
+                            <Box
+                              key={idx}
+                              onClick={() => {
+                                setSelectedScreenshotIndex(idx);
+                                setIsLightboxOpen(true);
+                              }}
+                              style={{
+                                position: "relative",
+                                borderRadius: "8px",
+                                overflow: "hidden",
+                                border: isGif
+                                  ? "1px solid var(--mantine-color-grape-6)"
+                                  : "1px solid var(--mantine-color-default-border)",
+                                cursor: "pointer",
+                                transition: "all 150ms ease",
+                                contentVisibility: "auto" as any,
+                                containIntrinsicSize: "200px 130px",
+                              }}
+                            >
+                              <Image
+                                src={thumbUrl}
+                                radius="md"
+                                h={130}
+                                loading="lazy"
+                                decoding="async"
+                                fallbackSrc="https://placehold.co/300x180/1a1b1e/909296?text=Screenshot"
+                                style={{ objectFit: "cover" }}
+                              />
+                              {isGif && (
+                                <Badge
+                                  size="xs"
+                                  color="grape"
+                                  variant="filled"
+                                  style={{
+                                    position: "absolute",
+                                    top: 6,
+                                    left: 6,
+                                    zIndex: 2,
+                                    pointerEvents: "none",
+                                    boxShadow: "0 2px 8px rgba(0,0,0,0.5)",
+                                  }}
+                                >
+                                  GIF
+                                </Badge>
+                              )}
+                              <Box
+                                style={{
+                                  position: "absolute",
+                                  bottom: 6,
+                                  right: 6,
+                                  backgroundColor: "rgba(0, 0, 0, 0.7)",
+                                  padding: "4px",
+                                  borderRadius: "4px",
+                                  display: "flex",
+                                  alignItems: "center",
+                                }}
+                              >
+                                <Maximize2 size={12} color="#ffffff" />
+                              </Box>
+                            </Box>
+                          );
+                        })}
+                      </SimpleGrid>
+                    );
+                  })()}
+                  </Box>
+                </Box>
+              )}
+
+              {/* SECTION 4: Videos & Trailers */}
+              {post.videos.length > 0 && (
+                <Box>
+                  <Group gap="xs" mb="sm">
+                    <Film size={16} color={`var(--mantine-color-${accentColor}-4)`} />
+                    <Title order={5} className="heading-font">
+                      Trailers
+                    </Title>
+                    <Badge size="xs" variant="light" color={accentColor}>
+                      {post.videos.length}
+                    </Badge>
+                  </Group>
+                  <Stack gap="md">
+                    {post.videos.length > 0 ? (
+                      <>
+                        {/* Currently Selected Active Video Player */}
+                        {(() => {
+                          const currentVidUrl =
+                            post.videos[activeVideoIndex] || post.videos[0];
+                          const embedUrl = getYoutubeEmbedUrl(currentVidUrl);
+
+                          return (
+                            <Paper
+                              p="xs"
+                              bg="var(--mantine-color-default)"
+                              radius="md"
+                              style={{
+                                border: "1px solid var(--mantine-color-blue-6)",
+                              }}
+                            >
+                              {embedUrl ? (
+                                <Box
+                                  style={{
+                                    position: "relative",
+                                    paddingTop: "56.25%",
+                                    borderRadius: "8px",
+                                    overflow: "hidden",
+                                  }}
+                                >
+                                  <iframe
+                                    src={embedUrl}
+                                    title={`Trailer ${activeVideoIndex + 1}`}
+                                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                                    allowFullScreen
+                                    style={{
+                                      position: "absolute",
+                                      top: 0,
+                                      left: 0,
+                                      width: "100%",
+                                      height: "100%",
+                                      border: "none",
+                                    }}
+                                  />
+                                </Box>
+                              ) : (
+                                <Box
+                                  style={{
+                                    position: "relative",
+                                    paddingTop: "56.25%",
+                                    borderRadius: "8px",
+                                    overflow: "hidden",
+                                    backgroundColor: "#000000",
+                                  }}
+                                >
+                                  <video
+                                    src={currentVidUrl}
+                                    controls
+                                    playsInline
+                                    style={{
+                                      position: "absolute",
+                                      top: 0,
+                                      left: 0,
+                                      width: "100%",
+                                      height: "100%",
+                                      objectFit: "contain",
+                                    }}
+                                  />
+                                </Box>
+                              )}
+                            </Paper>
+                          );
+                        })()}
+
+                        {/* Video Selector Buttons */}
+                        {post.videos.length > 1 && (
+                          <Group gap="xs" wrap="wrap">
+                            {post.videos.map((_vid, idx) => (
+                              <Button
+                                key={idx}
+                                size="xs"
+                                radius="md"
+                                variant={
+                                  activeVideoIndex === idx
+                                    ? "filled"
+                                    : "outline"
+                                }
+                                color={post.source === "steamrip" ? "cyan" : "blue"}
+                                leftSection={<Play size={12} />}
+                                onClick={() => setActiveVideoIndex(idx)}
+                                style={{ cursor: "pointer" }}
+                              >
+                                Video #{idx + 1}
+                              </Button>
+                            ))}
+                          </Group>
+                        )}
+                      </>
+                    ) : (
+                      <Paper
+                        p="xl"
+                        bg="var(--mantine-color-default)"
+                        radius="md"
+                        style={{
+                          textAlign: "center",
+                          border: "1px dashed var(--mantine-color-default-border)",
+                        }}
+                      >
+                        <Text size="xs" c="dimmed">
+                          No video trailers available for this repack post.
+                        </Text>
+                      </Paper>
+                    )}
+                  </Stack>
+                </Box>
+              )}
+
+              {/* SECTION 1: Download Mirrors (Collapsible) */}
+              <Box ref={mirrorsSectionRef}>
+                <UnstyledButton
+                  onClick={() => setMirrorsOpen((v) => !v)}
+                  w="100%"
+                  style={{
+                    padding: "10px 14px",
+                    borderRadius: "var(--mantine-radius-md)",
+                    backgroundColor: "var(--mantine-color-default)",
+                    border: "1px solid var(--mantine-color-default-border)",
+                    cursor: "pointer",
+                  }}
                 >
-                  Download Mirrors (
-                  {effectiveMirrorGroups.reduce(
-                    (acc, g) => acc + g.links.length,
-                    0,
-                  )}
-                  )
-                </Tabs.Tab>
-
-                {post.gameUpdates.length > 0 && (
-                  <Tabs.Tab
-                    value="updates"
-                    leftSection={<FileCode size={15} />}
-                    className="heading-font"
-                    style={{ fontWeight: 600, cursor: "pointer" }}
-                  >
-                    Updates & Patches ({post.gameUpdates.length})
-                  </Tabs.Tab>
-                )}
-
-                {post.screenshots.length > 0 && (
-                  <Tabs.Tab
-                    value="gallery"
-                    leftSection={<ImageIcon size={15} />}
-                    className="heading-font"
-                    style={{ fontWeight: 600, cursor: "pointer" }}
-                  >
-                    Screenshots ({post.screenshots.length})
-                  </Tabs.Tab>
-                )}
-
-                {post.videos.length > 0 && (
-                  <Tabs.Tab
-                    value="videos"
-                    leftSection={<Film size={15} />}
-                    className="heading-font"
-                    style={{ fontWeight: 600, cursor: "pointer" }}
-                  >
-                    Trailers ({post.videos.length})
-                  </Tabs.Tab>
-                )}
-
-                <Tabs.Tab
-                  value="details"
-                  leftSection={<HardDrive size={15} />}
-                  className="heading-font"
-                  style={{ fontWeight: 600, cursor: "pointer" }}
-                >
-                  Game Info & Specs
-                </Tabs.Tab>
-              </Tabs.List>
-
-              {/* TAB 1: Download Mirrors */}
-              <Tabs.Panel value="links">
-                <ScrollArea h={340} offsetScrollbars type="auto">
-                  <Stack gap="md" pr="xs">
+                  <Group justify="space-between" align="center" w="100%">
+                    <Group gap="xs">
+                      <Download size={16} color={`var(--mantine-color-${accentColor}-4)`} />
+                      <Title order={5} className="heading-font">
+                        Download Mirrors
+                      </Title>
+                      <Badge size="xs" variant="light" color={accentColor}>
+                        {effectiveMirrorGroups.reduce((acc, g) => acc + g.links.length, 0)}
+                      </Badge>
+                    </Group>
+                    <Group gap={6}>
+                      <Text size="xs" c="dimmed">
+                        {mirrorsOpen ? "Hide" : "Show"}
+                      </Text>
+                      {mirrorsOpen ? (
+                        <ChevronDown size={16} color="var(--mantine-color-dimmed)" />
+                      ) : (
+                        <ChevronRight size={16} color="var(--mantine-color-dimmed)" />
+                      )}
+                    </Group>
+                  </Group>
+                </UnstyledButton>
+                <Collapse expanded={mirrorsOpen}>
+                  <Stack gap="md" mt="sm">
                     {effectiveMirrorGroups.length > 0 ? (
                       effectiveMirrorGroups.map((group, idx) => {
                         const isMagnetGroup = group.category
@@ -1016,7 +1766,7 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
                                       <Button
                                         onClick={() => openInBrowser(link.url)}
                                         variant={isMagnet ? "filled" : "light"}
-                                        color={post.source === "recomp" ? "violet" : post.source === "steamrip" ? "cyan" : "blue"}
+                                        color={post.source === "steamrip" ? "cyan" : "blue"}
                                         size="xs"
                                         radius="md"
                                         justify="space-between"
@@ -1032,7 +1782,7 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
                                         <>
                                           <Tooltip label="Download in-app (Torrent Manager)" withArrow position="top">
                                             <ActionIcon
-                                              color={post.source === "recomp" ? "violet" : post.source === "steamrip" ? "cyan" : "blue"}
+                                              color={post.source === "steamrip" ? "cyan" : "blue"}
                                               variant="light"
                                               size="md"
                                               onClick={() => {
@@ -1076,9 +1826,9 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
                         }
 
                         // Non-magnet group — group links by hoster with collapsible sections
-                        const isRecomp = post.source === "recomp"; const linksByHoster = group.links.reduce<Record<string, typeof group.links>>((acc, link) => {
-                          if (!isRecomp && isMediaOrBadDownloadUrl(link.url)) {return acc;}
-                          const hoster = getHosterName(link.url, link.name, isRecomp);
+                        const linksByHoster = group.links.reduce<Record<string, typeof group.links>>((acc, link) => {
+                          if (isMediaOrBadDownloadUrl(link.url)) {return acc;}
+                          const hoster = getHosterName(link.url, link.name);
                           if (!hoster) {return acc;}
                           if (!acc[hoster]) {acc[hoster] = [];}
                           acc[hoster].push(link);
@@ -1116,7 +1866,7 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
                                   postTitle={post.title}
                                   postCoverUrl={post.coverUrl}
                                   postRepackSize={post.repackSize}
-                                  postUrl={post.url} defaultOpen={isRecomp} isRecomp={isRecomp}
+                                  postUrl={post.url}
                                 />
                               ))}
                             </Stack>
@@ -1144,11 +1894,9 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
                           color={
                             post.id.startsWith("igdb-")
                               ? "yellow"
-                              : post.source === "recomp"
-                                ? "violet"
-                                : post.source === "steamrip"
-                                  ? "cyan"
-                                  : "blue"
+                              : post.source === "steamrip"
+                                ? "cyan"
+                                : "blue"
                           }
                           size="xs"
                           radius="md"
@@ -1157,22 +1905,29 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
                         >
                           {post.id.startsWith("igdb-")
                             ? "View Game on IGDB"
-                            : post.source === "recomp"
-                              ? "View on Official Repository"
-                              : post.source === "steamrip"
-                                ? "View Mirrors on Official SteamRip Site"
-                                : "View Mirrors on Official FitGirl Site"}
+                            : post.source === "steamrip"
+                              ? "View Mirrors on Official SteamRip Site"
+                              : "View Mirrors on Official FitGirl Site"}
                         </Button>
                       </Paper>
                     )}
                   </Stack>
-                </ScrollArea>
-              </Tabs.Panel>
+                </Collapse>
+              </Box>
 
-              {/* TAB 2: Game Updates & Patches */}
-              <Tabs.Panel value="updates">
-                <ScrollArea h={340} offsetScrollbars type="auto">
-                  <Stack gap="sm" pr="xs">
+              {/* SECTION 2: Game Updates & Patches */}
+              {post.gameUpdates.length > 0 && (
+                <Box>
+                  <Group gap="xs" mb="sm">
+                    <FileCode size={16} color="var(--mantine-color-teal-4)" />
+                    <Title order={5} className="heading-font">
+                      Updates &amp; Patches
+                    </Title>
+                    <Badge size="xs" variant="light" color="teal">
+                      {post.gameUpdates.length}
+                    </Badge>
+                  </Group>
+                  <Stack gap="sm">
                     {post.gameUpdates.length > 0 ? (
                       post.gameUpdates.map((update, idx) => (
                         <Paper
@@ -1264,322 +2019,72 @@ export const RepackDetailModal: React.FC<RepackDetailModalProps> = ({
                       </Paper>
                     )}
                   </Stack>
-                </ScrollArea>
-              </Tabs.Panel>
+                </Box>
+              )}
 
-              {/* TAB 3: Screenshots Gallery (with Lightbox click preview) */}
-              <Tabs.Panel value="gallery">
-                <ScrollArea h={340} offsetScrollbars type="auto">
-                  {(() => {
-                    const allScreenshots = post.screenshots || [];
-                    const gifScreenshots = allScreenshots.filter(
-                      (s) => s && /\.gif(?:\?.*)?$/i.test(s),
-                    );
-                    const staticScreenshots = allScreenshots.filter(
-                      (s) => s && !/\.gif(?:\?.*)?$/i.test(s),
-                    );
-                    const sortedScreenshots = [
-                      ...gifScreenshots,
-                      ...staticScreenshots,
-                    ];
-
-                    return (
-                      <SimpleGrid
-                        cols={{ base: 2, sm: 3 }}
-                        spacing="sm"
-                        pr="xs"
-                      >
-                        {sortedScreenshots.map((src, idx) => {
-                          const isGif = /\.gif(?:\?.*)?$/i.test(src);
-                          const thumbUrl = getRiotpixels240pUrl(src);
-                          return (
-                            <Box
-                              key={idx}
-                              onClick={() => {
-                                setSelectedScreenshotIndex(idx);
-                                setIsLightboxOpen(true);
-                              }}
-                              style={{
-                                position: "relative",
-                                borderRadius: "8px",
-                                overflow: "hidden",
-                                border: isGif
-                                  ? "1px solid var(--mantine-color-grape-6)"
-                                  : "1px solid var(--mantine-color-default-border)",
-                                cursor: "pointer",
-                                transition: "all 150ms ease",
-                                contentVisibility: "auto" as any,
-                                containIntrinsicSize: "200px 130px",
-                              }}
-                            >
-                              <Image
-                                src={thumbUrl}
-                                radius="md"
-                                h={130}
-                                loading="lazy"
-                                decoding="async"
-                                fallbackSrc="https://placehold.co/300x180/1a1b1e/909296?text=Screenshot"
-                                style={{ objectFit: "cover" }}
-                              />
-                              {isGif && (
-                                <Badge
-                                  size="xs"
-                                  color="grape"
-                                  variant="filled"
-                                  style={{
-                                    position: "absolute",
-                                    top: 6,
-                                    left: 6,
-                                    zIndex: 2,
-                                    pointerEvents: "none",
-                                    boxShadow: "0 2px 8px rgba(0,0,0,0.5)",
-                                  }}
-                                >
-                                  GIF
-                                </Badge>
-                              )}
-                              <Box
-                                style={{
-                                  position: "absolute",
-                                  bottom: 6,
-                                  right: 6,
-                                  backgroundColor: "rgba(0, 0, 0, 0.7)",
-                                  padding: "4px",
-                                  borderRadius: "4px",
-                                  display: "flex",
-                                  alignItems: "center",
-                                }}
-                              >
-                                <Maximize2 size={12} color="#ffffff" />
-                              </Box>
-                            </Box>
-                          );
-                        })}
-                      </SimpleGrid>
-                    );
-                  })()}
-                </ScrollArea>
-              </Tabs.Panel>
-
-              {/* TAB 4: Videos & Trailers (Interactive Inline Embed) */}
-              <Tabs.Panel value="videos">
-                <ScrollArea h={340} offsetScrollbars type="auto">
-                  <Stack gap="md" pr="xs">
-                    {post.videos.length > 0 ? (
-                      <>
-                        {/* Currently Selected Active Video Player */}
-                        {(() => {
-                          const currentVidUrl =
-                            post.videos[activeVideoIndex] || post.videos[0];
-                          const embedUrl = getYoutubeEmbedUrl(currentVidUrl);
-
-                          return (
-                            <Paper
-                              p="xs"
-                              bg="var(--mantine-color-default)"
-                              radius="md"
-                              style={{
-                                border: "1px solid var(--mantine-color-blue-6)",
-                              }}
-                            >
-                              {embedUrl ? (
-                                <Box
-                                  style={{
-                                    position: "relative",
-                                    paddingTop: "56.25%",
-                                    borderRadius: "8px",
-                                    overflow: "hidden",
-                                  }}
-                                >
-                                  <iframe
-                                    src={embedUrl}
-                                    title={`Trailer ${activeVideoIndex + 1}`}
-                                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                                    allowFullScreen
-                                    style={{
-                                      position: "absolute",
-                                      top: 0,
-                                      left: 0,
-                                      width: "100%",
-                                      height: "100%",
-                                      border: "none",
-                                    }}
-                                  />
-                                </Box>
-                              ) : (
-                                <Box
-                                  style={{
-                                    position: "relative",
-                                    paddingTop: "56.25%",
-                                    borderRadius: "8px",
-                                    overflow: "hidden",
-                                    backgroundColor: "#000000",
-                                  }}
-                                >
-                                  <video
-                                    src={currentVidUrl}
-                                    controls
-                                    playsInline
-                                    style={{
-                                      position: "absolute",
-                                      top: 0,
-                                      left: 0,
-                                      width: "100%",
-                                      height: "100%",
-                                      objectFit: "contain",
-                                    }}
-                                  />
-                                </Box>
-                              )}
-                            </Paper>
-                          );
-                        })()}
-
-                        {/* Video Selector Buttons */}
-                        {post.videos.length > 1 && (
-                          <Group gap="xs" wrap="wrap">
-                            {post.videos.map((_vid, idx) => (
-                              <Button
-                                key={idx}
-                                size="xs"
-                                radius="md"
-                                variant={
-                                  activeVideoIndex === idx
-                                    ? "filled"
-                                    : "outline"
-                                }
-                                color={post.source === "recomp" ? "violet" : post.source === "steamrip" ? "cyan" : "blue"}
-                                leftSection={<Play size={12} />}
-                                onClick={() => setActiveVideoIndex(idx)}
-                                style={{ cursor: "pointer" }}
-                              >
-                                Video #{idx + 1}
-                              </Button>
-                            ))}
-                          </Group>
-                        )}
-                      </>
-                    ) : (
+              {/* SECTION 6: Steam Achievements */}
+              {post.achievements && post.achievements.length > 0 && (
+                <Box>
+                  <Group gap="xs" mb="sm">
+                    <Trophy size={16} color="var(--mantine-color-yellow-4)" />
+                    <Title order={5} className="heading-font">
+                      Achievements
+                    </Title>
+                    <Badge size="xs" variant="light" color="yellow">
+                      {post.achievements.length}
+                    </Badge>
+                  </Group>
+                  <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="xs">
+                    {post.achievements.map((ach, idx) => (
                       <Paper
-                        p="xl"
+                        key={ach.name || idx}
+                        p="sm"
                         bg="var(--mantine-color-default)"
                         radius="md"
                         style={{
-                          textAlign: "center",
-                          border: "1px dashed var(--mantine-color-default-border)",
+                          border: "1px solid var(--mantine-color-default-border)",
                         }}
                       >
-                        <Text size="xs" c="dimmed">
-                          No video trailers available for this repack post.
-                        </Text>
-                      </Paper>
-                    )}
-                  </Stack>
-                </ScrollArea>
-              </Tabs.Panel>
-
-              {/* TAB 5: Game Info & Specs */}
-              <Tabs.Panel value="details">
-                <ScrollArea h={340} offsetScrollbars type="auto">
-                  <Stack gap="md" pr="xs">
-                    {/* Key Attributes Pills */}
-                    <Paper
-                      p="md"
-                      bg="var(--mantine-color-default)"
-                      radius="md"
-                      style={{
-                        border: "1px solid var(--mantine-color-default-border)",
-                      }}
-                    >
-                      <Stack gap="xs">
-                        {post.companies && (
-                          <Group gap="xs" align="flex-start">
-                            <Globe
-                              size={14}
-                              color="var(--mantine-color-blue-4)"
-                              style={{ marginTop: 2 }}
-                            />
-                            <Text size="xs" c="dimmed">
-                              <Text span fw={700} c="var(--mantine-color-text)">
-                                Companies / Developers:
-                              </Text>{" "}
-                              {post.companies}
-                            </Text>
-                          </Group>
-                        )}
-
-                        {post.languages && (
-                          <Group gap="xs" align="flex-start">
-                            <Tag
-                              size={14}
-                              color="var(--mantine-color-blue-4)"
-                              style={{ marginTop: 2 }}
-                            />
-                            <Text size="xs" c="dimmed">
-                              <Text span fw={700} c="var(--mantine-color-text)">
-                                Languages Supported:
-                              </Text>{" "}
-                              {post.languages}
-                            </Text>
-                          </Group>
-                        )}
-
-                        {post.genres.length > 0 && (
-                          <Group gap="xs" align="center" mt={4}>
-                            <Text size="xs" fw={700} c="var(--mantine-color-text)">
-                              Genres:
-                            </Text>
-                            <Group gap={6} wrap="wrap">
-                              {post.genres.map((g, i) => (
-                                <Badge
-                                  key={i}
-                                  size="xs"
-                                  variant="outline"
-                                  color={post.source === "recomp" ? "violet" : post.source === "steamrip" ? "cyan" : "blue"}
-                                >
-                                  {g}
+                        <Group gap="sm" align="flex-start" wrap="nowrap">
+                          <AchievementIcon icon={ach.icon} icongray={ach.icongray} />
+                          <Stack gap={2} style={{ minWidth: 0, flex: 1 }}>
+                            <Group gap={6} justify="space-between" wrap="nowrap">
+                              <Text size="xs" fw={700} lineClamp={1}>
+                                {ach.displayName}
+                              </Text>
+                              {ach.hidden && (
+                                <Badge size="xs" variant="light" color="gray" style={{ flexShrink: 0 }}>
+                                  Hidden
                                 </Badge>
-                              ))}
+                              )}
                             </Group>
-                          </Group>
-                        )}
-                      </Stack>
-                    </Paper>
+                            {ach.description && (
+                              <Text size="xs" c="dimmed" style={{ lineHeight: 1.35 }}>
+                                {ach.description}
+                              </Text>
+                            )}
+                          </Stack>
+                        </Group>
+                      </Paper>
+                    ))}
+                  </SimpleGrid>
+                </Box>
+              )}
 
-                    {/* Game Description */}
-                    <Paper
-                      p="md"
-                      bg="var(--mantine-color-default)"
-                      radius="md"
-                      style={{
-                        border: "1px solid var(--mantine-color-default-border)",
-                      }}
-                    >
-                      <Title
-                        order={5}
-                        c="blue.4"
-                        mb="xs"
-                        className="heading-font"
-                      >
-                        Repack Features & Overview
-                      </Title>
-                      <Text
-                        size="xs"
-                        c="var(--mantine-color-text)"
-                        style={{
-                          whiteSpace: "pre-line",
-                          lineHeight: 1.5,
-                          opacity: 0.9,
-                        }}
-                      >
-                        {post.description ||
-                          "No detailed description provided for this repack."}
-                      </Text>
-                    </Paper>
-                  </Stack>
-                </ScrollArea>
-              </Tabs.Panel>
-            </Tabs>
+              {/* SECTION 7: Community Ratings & Chat */}
+              <Box pb="md">
+                <Group gap="xs" mb="sm">
+                  <Info size={16} color={`var(--mantine-color-${accentColor}-4)`} />
+                  <Title order={5} className="heading-font">
+                    Ratings &amp; Comments
+                  </Title>
+                </Group>
+                <GameRatingsChatSection
+                  gameKey={`${post.source || "fitgirl"}:${post.id}`}
+                  gameTitle={post.title}
+                />
+              </Box>
+            </Stack>
           </Box>
         </Box>
       </Drawer>

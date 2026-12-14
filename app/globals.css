@@ -225,7 +225,7 @@ h3,
 }
 
 .library-grid-container {
-  contain: content;
+  contain: layout style;
 }
 
 /* Fluent Interactive Card Enhancements */
@@ -439,6 +439,15 @@ html[data-mantine-color-scheme="light"] .fusionx-list-row.is-selected {
 
 .daze-poster-card:hover .daze-poster-img {
   transform: scale(1.05);
+}
+
+.daze-poster-card .daze-rest-badge {
+  transition: opacity 150ms ease;
+}
+
+.daze-poster-card:hover .daze-rest-badge,
+.daze-poster-card:focus-within .daze-rest-badge {
+  opacity: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -9,6 +9,7 @@ import {
   mantineHtmlProps,
 } from "@mantine/core";
 import { theme } from "../theme";
+import { CustomContextMenu } from "../components/CustomContextMenu";
 
 export const metadata = {
   title: "FitRepacks Launcher",
@@ -29,6 +30,7 @@ export default function RootLayout({ children }: { children: any }) {
       <body className="antialiased selection:bg-blue-600 selection:text-white">
         <MantineProvider theme={theme} defaultColorScheme="dark">
           {children}
+          <CustomContextMenu />
         </MantineProvider>
       </body>
     </html>

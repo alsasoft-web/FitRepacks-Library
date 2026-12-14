@@ -45,6 +45,11 @@ import {
   Check,
   Sparkles,
   MapPin,
+  Globe,
+  Map as MapIcon,
+  Home,
+  ArrowLeft,
+  ArrowRight,
 } from "lucide-react";
 import { MapViewer } from "../../components/maps/MapViewer";
 import { MapData, MapItem } from "../../components/maps/types";
@@ -58,7 +63,9 @@ import {
   findMatchingMap,
   resolveCanonicalMapGenieSlug,
   STATIC_POPULAR_MAPS,
+  KNOWN_GAME_ALIASES,
 } from "../../lib/gameMaps";
+import { findWandFallbackForGame, resolveWandMapForViewer } from "../../lib/wandMaps";
 import {
   getOfflineMapData,
   saveOfflineMapData,
@@ -111,8 +118,365 @@ function MapOverlayContent() {
   const [libraryGames, setLibraryGames] = useState<Game[]>([]);
   const [gameSearchQuery, setGameSearchQuery] = useState("");
 
-  // Hydration safety flag
+  // Overlay Hub / Mode ("hub" | "map" | "browser") & Floating Window State
+  const [overlayMode, setOverlayMode] = useState<"hub" | "map" | "browser">("hub");
+  const [hubSelectedIdx, setHubSelectedIdx] = useState<0 | 1>(0);
+  const [browserUrl, setBrowserUrl] = useState("https://www.google.com");
+  const [browserInputUrl, setBrowserInputUrl] = useState("https://www.google.com");
+  const browserContainerRef = useRef<HTMLDivElement | null>(null);
+  const [panelPos, setPanelPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [panelSize, setPanelSize] = useState<{ width: number; height: number } | null>(null);
+  const [isPanelMinimized, setIsPanelMinimized] = useState(false);
+  const [isMaximized, setIsMaximized] = useState(false);
+  const [overlayShowTick, setOverlayShowTick] = useState(0);
+  const hasRestoredWindowStateRef = useRef(false);
+
+  // Restore last opened section (hub/map/browser), position, and size
+  useEffect(() => {
+    if (typeof window === "undefined") {return;}
+    try {
+      const raw = localStorage.getItem("fitrepacks_overlay_window_state_v1");
+      if (raw) {
+        const saved = JSON.parse(raw);
+        if (saved.overlayMode === "hub" || saved.overlayMode === "map" || saved.overlayMode === "browser") {
+          setOverlayMode(saved.overlayMode);
+        }
+        if (saved.panelPos && typeof saved.panelPos.x === "number" && typeof saved.panelPos.y === "number") {
+          setPanelPos(saved.panelPos);
+        }
+        if (saved.panelSize && typeof saved.panelSize.width === "number" && typeof saved.panelSize.height === "number") {
+          setPanelSize(saved.panelSize);
+        }
+        if (typeof saved.isPanelMinimized === "boolean") {
+          setIsPanelMinimized(saved.isPanelMinimized);
+        }
+        if (typeof saved.isMaximized === "boolean") {
+          setIsMaximized(saved.isMaximized);
+        }
+      }
+    } catch (_) {}
+    hasRestoredWindowStateRef.current = true;
+  }, []);
+
+  // Persist last opened section, position, and size
+  useEffect(() => {
+    if (typeof window === "undefined" || !hasRestoredWindowStateRef.current) {return;}
+    try {
+      localStorage.setItem(
+        "fitrepacks_overlay_window_state_v1",
+        JSON.stringify({
+          overlayMode,
+          panelPos,
+          panelSize,
+          isPanelMinimized,
+          isMaximized,
+        }),
+      );
+    } catch (_) {}
+  }, [overlayMode, panelPos, panelSize, isPanelMinimized, isMaximized]);
+
+  // Hydration safety flag & live HUD clock
   const [mounted, setMounted] = useState(false);
+  const [hudClock, setHudClock] = useState("");
+
+  useEffect(() => {
+    const updateClock = () => {
+      try {
+        setHudClock(
+          new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        );
+      } catch (_) {}
+    };
+    updateClock();
+    const timer = setInterval(updateClock, 15000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const switchOverlayMode = useCallback(async (nextMode: "hub" | "map" | "browser") => {
+    setOverlayMode(nextMode);
+    setIsPanelMinimized(false);
+    if (nextMode !== "browser" && isTauriEnvironment()) {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("hide_overlay_browser_webview");
+      } catch (_) {}
+    }
+  }, []);
+
+  const handleMinimizePanel = useCallback(async () => {
+    setIsPanelMinimized(true);
+    if (overlayMode === "browser" && isTauriEnvironment()) {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("hide_overlay_browser_webview");
+      } catch (_) {}
+    }
+  }, [overlayMode]);
+
+  const handlePanelDragStart = useCallback(
+    (e: React.MouseEvent) => {
+      if (e.button !== 0 || isMaximized) {return;}
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("button, [role='button'], input")) {return;}
+      e.preventDefault();
+      e.stopPropagation();
+
+      const startMouseX = e.clientX;
+      const startMouseY = e.clientY;
+      const startX = panelPos.x;
+      const startY = panelPos.y;
+
+      const onMove = (moveEvent: MouseEvent) => {
+        const dx = moveEvent.clientX - startMouseX;
+        const dy = moveEvent.clientY - startMouseY;
+        const maxX = Math.max(80, window.innerWidth * 0.45);
+        const maxY = Math.max(80, window.innerHeight * 0.4);
+        setPanelPos({
+          x: Math.max(-maxX, Math.min(maxX, startX + dx)),
+          y: Math.max(-maxY, Math.min(maxY, startY + dy)),
+        });
+      };
+
+      const onUp = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    [isMaximized, panelPos],
+  );
+
+  const handlePanelResizeStart = useCallback(
+    (e: React.MouseEvent) => {
+      if (e.button !== 0 || isMaximized) {return;}
+      e.preventDefault();
+      e.stopPropagation();
+
+      const startMouseX = e.clientX;
+      const startMouseY = e.clientY;
+      const startW = panelSize?.width ?? Math.round(window.innerWidth * 0.88);
+      const startH = panelSize?.height ?? Math.round(window.innerHeight * 0.82);
+
+      const onMove = (moveEvent: MouseEvent) => {
+        const dw = moveEvent.clientX - startMouseX;
+        const dh = moveEvent.clientY - startMouseY;
+        setPanelSize({
+          width: Math.max(420, Math.min(window.innerWidth - 24, startW + dw)),
+          height: Math.max(300, Math.min(window.innerHeight - 72, startH + dh)),
+        });
+      };
+
+      const onUp = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    [isMaximized, panelSize],
+  );
+
+  // Re-sync embedded browser when overlay is shown again (without resetting open section/position/size)
+  useEffect(() => {
+    if (!isTauriEnvironment()) {return;}
+    let unlisten: (() => void) | null = null;
+    import("@tauri-apps/api/event").then(({ listen }) => {
+      listen("overlay-shown", () => {
+        setOverlayShowTick((t) => t + 1);
+      }).then((fn) => {
+        unlisten = fn;
+      });
+    });
+    return () => {
+      if (unlisten) {unlisten();}
+    };
+  }, []);
+
+  // Auto-hide overlay when it loses focus (e.g. Alt+Tab to another app)
+  useEffect(() => {
+    if (!isTauriEnvironment()) {return;}
+    const onWindowBlur = () => {
+      setTimeout(() => {
+        if (!document.hasFocus() && overlayMode !== "browser") {
+          import("@tauri-apps/api/core").then(({ invoke }) => {
+            invoke("hide_map_overlay_cmd", { restoreFocus: false }).catch(() => {});
+          });
+        }
+      }, 120);
+    };
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("blur", onWindowBlur);
+    };
+  }, [overlayMode]);
+
+  // Sync embedded WebView2 child browser bounds & URL when in "browser" mode
+  useEffect(() => {
+    if (overlayMode !== "browser" || isPanelMinimized || !isTauriEnvironment()) {return;}
+
+    let cancelled = false;
+    const syncBoundsAndOpen = async (navigateToUrl?: string) => {
+      const el = browserContainerRef.current;
+      if (!el || cancelled) {return;}
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 50 || rect.height < 50) {return;}
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        if (navigateToUrl) {
+          await invoke("open_overlay_browser_webview", {
+            url: navigateToUrl,
+            x: rect.left,
+            y: rect.top,
+            width: rect.width,
+            height: rect.height,
+          });
+        } else {
+          await invoke("set_webview_bounds", {
+            label: "overlay-browser",
+            x: Math.round(rect.left),
+            y: Math.round(rect.top),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+          });
+        }
+      } catch (_) {}
+    };
+
+    syncBoundsAndOpen(browserUrl);
+
+    const el = browserContainerRef.current;
+    let ro: ResizeObserver | null = null;
+    let resizeTimer: ReturnType<typeof setTimeout> | null = null;
+    if (el && typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        if (resizeTimer) {clearTimeout(resizeTimer);}
+        resizeTimer = setTimeout(() => {
+          syncBoundsAndOpen();
+        }, 50);
+      });
+      ro.observe(el);
+    }
+    return () => {
+      cancelled = true;
+      if (resizeTimer) {clearTimeout(resizeTimer);}
+      if (ro) {ro.disconnect();}
+    };
+  }, [overlayMode, browserUrl, isPanelMinimized, panelPos, panelSize, isMaximized, overlayShowTick]);
+
+  const handleBrowserNavigate = useCallback((rawInput?: string) => {
+    const raw = (rawInput ?? browserInputUrl).trim();
+    if (!raw) {return;}
+    let target = raw;
+    if (!/^https?:\/\//i.test(target)) {
+      if (target.includes(".") && !target.includes(" ")) {
+        target = `https://${target}`;
+      } else {
+        target = `https://www.google.com/search?q=${encodeURIComponent(target)}`;
+      }
+    }
+    setBrowserInputUrl(target);
+    setBrowserUrl(target);
+  }, [browserInputUrl]);
+
+  // Keyboard shortcuts inside overlay (Hub navigation, M for Map, B for Browser, Alt+H for Hub)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable);
+
+      if (!inInput && e.key === "Escape") {
+        e.preventDefault();
+        if (isTauriEnvironment()) {
+          import("@tauri-apps/api/core").then(({ invoke }) => {
+            invoke("hide_map_overlay_cmd", { restoreFocus: false }).catch(() => {});
+          });
+        }
+        return;
+      }
+
+      if (overlayMode === "hub" && !inInput) {
+        if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Tab") {
+          e.preventDefault();
+          setHubSelectedIdx((prev) => (prev === 0 ? 1 : 0));
+        } else if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          switchOverlayMode(hubSelectedIdx === 0 ? "map" : "browser");
+        } else if (e.key === "1" || e.key.toLowerCase() === "m") {
+          e.preventDefault();
+          switchOverlayMode("map");
+        } else if (e.key === "2" || e.key.toLowerCase() === "b") {
+          e.preventDefault();
+          switchOverlayMode("browser");
+        }
+      } else if (overlayMode !== "hub" && e.altKey && e.key.toLowerCase() === "h") {
+        e.preventDefault();
+        switchOverlayMode("hub");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [overlayMode, hubSelectedIdx, switchOverlayMode]);
+
+  // Controller navigation inside Overlay Hub (D-Pad/Stick Left/Right, A=Open, X=Map, Y=Browser, B=Close, LB+RB=Hub)
+  useEffect(() => {
+    if (typeof navigator === "undefined" || typeof navigator.getGamepads !== "function") {
+      return;
+    }
+    let rafId = 0;
+    let lastMoveTs = 0;
+    let prevBtns: Record<number, boolean> = {};
+
+    const poll = () => {
+      const pads = navigator.getGamepads();
+      const pad = pads ? Array.from(pads).find((p) => p && p.connected) : null;
+      if (pad) {
+        const now = performance.now();
+        const pressed = (idx: number) => Boolean(pad.buttons[idx]?.pressed);
+        const justPressed = (idx: number) => pressed(idx) && !prevBtns[idx];
+
+        if (overlayMode === "hub") {
+          const axisX = pad.axes[0] ?? 0;
+          if ((justPressed(14) || justPressed(15) || Math.abs(axisX) > 0.55) && now - lastMoveTs > 220) {
+            lastMoveTs = now;
+            setHubSelectedIdx((prev) => (prev === 0 ? 1 : 0));
+          }
+          if (justPressed(0)) {
+            switchOverlayMode(hubSelectedIdx === 0 ? "map" : "browser");
+          } else if (justPressed(2)) {
+            switchOverlayMode("map");
+          } else if (justPressed(3)) {
+            switchOverlayMode("browser");
+          } else if (justPressed(1)) {
+            if (isTauriEnvironment()) {
+              import("@tauri-apps/api/core").then(({ invoke }) => {
+                invoke("hide_map_overlay_cmd").catch(() => {});
+              });
+            }
+          }
+        } else if (pressed(4) && pressed(5) && now - lastMoveTs > 400) {
+          lastMoveTs = now;
+          switchOverlayMode("hub");
+        }
+
+        const nextPrev: Record<number, boolean> = {};
+        for (let i = 0; i < pad.buttons.length; i++) {
+          nextPrev[i] = Boolean(pad.buttons[i]?.pressed);
+        }
+        prevBtns = nextPrev;
+      }
+      rafId = requestAnimationFrame(poll);
+    };
+
+    rafId = requestAnimationFrame(poll);
+    return () => cancelAnimationFrame(rafId);
+  }, [overlayMode, hubSelectedIdx, switchOverlayMode]);
 
   useEffect(() => {
     async function loadLibrary() {
@@ -144,7 +508,6 @@ function MapOverlayContent() {
         if (typeof window !== "undefined") {
           window.focus();
         }
-        invoke("force_overlay_focus", { label: "map-overlay" }).catch(() => {});
         try {
           const info = await invoke<{
             game_slug: string;
@@ -159,7 +522,13 @@ function MapOverlayContent() {
             const rawSlug = info.game_slug.includes("--")
               ? info.game_slug.split("--")[0]
               : info.game_slug;
-            const matched = findMatchingMap(info.game_title, rawSlug);
+            let matched = findMatchingMap(info.game_title, rawSlug);
+            if (!matched) {
+              try {
+                await loadMapsFromMapGenie();
+                matched = findMatchingMap(info.game_title, rawSlug);
+              } catch (_) {}
+            }
             if (matched) {
               const gSlug =
                 matched.game_slug ||
@@ -175,28 +544,14 @@ function MapOverlayContent() {
               );
               setGameTitle(matched.game_title || info.game_title || gSlug);
             } else {
-              const lastValid =
-                typeof window !== "undefined"
-                  ? localStorage.getItem("fitrepacks_last_valid_map_game")
-                  : null;
-              const fallbackMatch = lastValid
-                ? findMatchingMap(undefined, lastValid)
-                : null;
-              const target =
-                fallbackMatch ||
-                findMatchingMap(undefined, "witcher-3") ||
-                STATIC_POPULAR_MAPS[0];
-              if (target) {
-                const gSlug =
-                  target.game_slug ||
-                  (target.slug.includes("--")
-                    ? target.slug.split("--")[0]
-                    : target.slug);
-                const savedMap = getLastOpenedMapSlug(gSlug);
-                setGameSlug(gSlug);
-                setActiveMapSlug(savedMap || target.map_slug || "default");
-                setGameTitle(target.game_title || target.title);
-              }
+              const savedMap = getLastOpenedMapSlug(rawSlug);
+              setGameSlug(rawSlug);
+              setActiveMapSlug(
+                info.map_slug && info.map_slug !== "default"
+                  ? info.map_slug
+                  : savedMap || "default",
+              );
+              setGameTitle(info.game_title || rawSlug);
             }
           }
         } catch (err) {
@@ -415,8 +770,6 @@ function MapOverlayContent() {
   const activeFetchIdRef = useRef(0);
 
   // Overlay Window State
-  const [isPinned, setIsPinned] = useState(true);
-  const [isMaximized, setIsMaximized] = useState(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(() => {
     if (typeof window !== "undefined") {
       try {
@@ -505,88 +858,12 @@ function MapOverlayContent() {
     };
   }, []);
 
-  // Window drag start handler
-  const handleStartDrag = useCallback(async (e?: React.MouseEvent | MouseEvent) => {
-    if (e) {
-      if (e.button !== 0 && e.button !== 1) {return;}
-      if (e.target) {
-        const target = e.target as HTMLElement;
-        if (
-          target.closest(
-            "button, [role='button'], input, select, textarea, a, .leaflet-control, [data-tauri-drag-region='false']",
-          )
-        ) {
-          return;
-        }
-      }
-    }
-    const win = await getOverlayWindow();
-    if (win) {
-      try {
-        await win.startDragging();
-      } catch (_) {}
-    }
-  }, []);
+  // Overlay is locked fullscreen over the game (no window dragging)
 
-  // Allow dragging window from anywhere on the overlay when Alt is held or with Middle-click
-  useEffect(() => {
-    const onWindowMouseDown = (e: MouseEvent) => {
-      if ((e.altKey && e.button === 0) || e.button === 1) {
-        handleStartDrag(e);
-      }
-    };
-    window.addEventListener("mousedown", onWindowMouseDown);
-    return () => {
-      window.removeEventListener("mousedown", onWindowMouseDown);
-    };
-  }, [handleStartDrag]);
-
-  // Load and apply per-game / global saved settings
+  // Load and apply per-game sidebar state
   useEffect(() => {
     if (typeof window === "undefined") {return;}
     try {
-      // 1. Pinned
-      const savedPinned = cleanGameSlug
-        ? localStorage.getItem(`fitrepacks_overlay_${cleanGameSlug}_pinned`)
-        : localStorage.getItem("fitrepacks_overlay_pinned");
-      if (savedPinned !== null) {
-        const pinVal = JSON.parse(savedPinned);
-        setIsPinned(pinVal);
-        getOverlayWindow().then((win) => {
-          win?.setAlwaysOnTop(pinVal).catch(() => {});
-        });
-      }
-
-      // 2. Window Size (Restore saved size)
-      const savedSizeStr =
-        (cleanGameSlug &&
-          localStorage.getItem(`fitrepacks_overlay_${cleanGameSlug}_size`)) ||
-        localStorage.getItem("fitrepacks_overlay_size");
-      if (savedSizeStr) {
-        const sizeObj = JSON.parse(savedSizeStr);
-        if (sizeObj && sizeObj.width && sizeObj.height) {
-          getOverlayWindow().then(async (win) => {
-            if (win) {
-              try {
-                const { LogicalSize } = await import("@tauri-apps/api/dpi");
-                await win.setSize(
-                  new LogicalSize(sizeObj.width, sizeObj.height),
-                );
-              } catch (_) {
-                try {
-                  const { LogicalSize } =
-                    await import("@tauri-apps/api/window");
-                  await win.setSize(
-                    new LogicalSize(sizeObj.width, sizeObj.height),
-                  );
-                } catch (_) {}
-              }
-            }
-          });
-        }
-      }
-
-      // 3. Sidebar Open State
       if (cleanGameSlug) {
         const savedSidebar = localStorage.getItem(
           `fitrepacks_map_sidebar_${cleanGameSlug}`,
@@ -680,30 +957,6 @@ function MapOverlayContent() {
     };
   }, [cleanGameSlug]);
 
-  // Always-On-Top Toggle
-  const toggleAlwaysOnTop = useCallback(
-    async (e: React.MouseEvent) => {
-      e.stopPropagation();
-      const nextState = !isPinned;
-      setIsPinned(nextState);
-      if (cleanGameSlug && typeof window !== "undefined") {
-        try {
-          localStorage.setItem(
-            `fitrepacks_overlay_${cleanGameSlug}_pinned`,
-            JSON.stringify(nextState),
-          );
-        } catch (_) {}
-      }
-      const win = await getOverlayWindow();
-      if (win) {
-        try {
-          await win.setAlwaysOnTop(nextState);
-        } catch (_) {}
-      }
-    },
-    [isPinned, cleanGameSlug],
-  );
-
   // Window Action Controls
   const handleMinimize = useCallback(async (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -715,19 +968,20 @@ function MapOverlayContent() {
     }
   }, []);
 
-  const handleToggleMaximize = useCallback(async (e: React.MouseEvent) => {
+  const handleToggleMaximize = useCallback((e: React.MouseEvent) => {
     e.stopPropagation();
-    const win = await getOverlayWindow();
-    if (win) {
-      try {
-        await win.toggleMaximize();
-        setIsMaximized(await win.isMaximized());
-      } catch (_) {}
-    }
+    setIsMaximized((prev) => !prev);
   }, []);
 
-  const handleClose = useCallback(async (e: React.MouseEvent) => {
-    e.stopPropagation();
+  const handleClose = useCallback(async (e?: React.MouseEvent) => {
+    if (e) {e.stopPropagation();}
+    if (isTauriEnvironment()) {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("hide_map_overlay_cmd");
+        return;
+      } catch (_) {}
+    }
     const win = await getOverlayWindow();
     if (win) {
       try {
@@ -771,21 +1025,24 @@ function MapOverlayContent() {
       }
 
       try {
-        offlineCached = await getOfflineMapData(cleanGameSlug, resolvedMapSlug);
-        if (!offlineCached && cleanGameSlug) {
-          offlineCached =
-            (await getOfflineMapData(cleanGameSlug, "default")) ||
-            (await getOfflineMapData(cleanGameSlug, "world")) ||
-            (await getOfflineMapData(cleanGameSlug, "empire-bay"));
-        }
-        if (offlineCached && fetchId === activeFetchIdRef.current) {
-          const hasLocations =
-            Array.isArray(offlineCached.locations) &&
-            offlineCached.locations.length > 0;
-          hadOfflineData = true;
-          setLoadedMapData(offlineCached);
-          if (hasLocations) {
-            setIsLoading(false);
+        const ready = await isMapOfflineReady(cleanGameSlug, resolvedMapSlug);
+        if (ready) {
+          offlineCached = await getOfflineMapData(cleanGameSlug, resolvedMapSlug);
+          if (!offlineCached && cleanGameSlug) {
+            offlineCached =
+              (await getOfflineMapData(cleanGameSlug, "default")) ||
+              (await getOfflineMapData(cleanGameSlug, "world")) ||
+              (await getOfflineMapData(cleanGameSlug, "empire-bay"));
+          }
+          if (offlineCached && fetchId === activeFetchIdRef.current) {
+            const hasLocations =
+              Array.isArray(offlineCached.locations) &&
+              offlineCached.locations.length > 0;
+            hadOfflineData = true;
+            setLoadedMapData(offlineCached);
+            if (hasLocations) {
+              setIsLoading(false);
+            }
           }
         }
       } catch (_) {}
@@ -825,6 +1082,33 @@ function MapOverlayContent() {
         }
 
         const gameData = getMapGenieGameBySlug(cleanGameSlug);
+
+        if (matched.length > 0 && matched.every((m) => m.source === "wand")) {
+          const wandRes = await resolveWandMapForViewer(
+            cleanGameSlug,
+            resolvedMapSlug,
+            gameTitle || matched[0]?.game_title,
+          );
+          if (fetchId !== activeFetchIdRef.current) {return;}
+          if (wandRes.availableMaps.length > 0) {
+            setAvailableMaps(wandRes.availableMaps);
+          }
+          if (wandRes.resolvedMapSlug && wandRes.resolvedMapSlug !== activeMapSlug) {
+            setActiveMapSlug(wandRes.resolvedMapSlug);
+          }
+          if (wandRes.resolvedMapSlug && wandRes.resolvedMapSlug !== "default") {
+            saveLastOpenedMapSlug(cleanGameSlug, wandRes.resolvedMapSlug);
+          }
+          if (wandRes.mapData) {
+            setLoadedMapData(wandRes.mapData);
+            setIsLoading(false);
+            return;
+          }
+          if (!hadOfflineData) {
+            throw new Error(`Failed to load Wand map data for '${cleanGameSlug}'.`);
+          }
+          return;
+        }
 
         if (matched.length > 0 && fetchId === activeFetchIdRef.current) {
           const mapItemsMap = new Map<string, MapItem>();
@@ -912,8 +1196,34 @@ function MapOverlayContent() {
         }
 
         if (!targetMapId && !hadOfflineData) {
+          const wandFallback = await findWandFallbackForGame(
+            cleanGameSlug,
+            gameTitle || currentMapItem?.game_title,
+            KNOWN_GAME_ALIASES[cleanGameSlug] || [],
+          ).catch(() => null);
+
+          if (wandFallback) {
+            const wandRes = await resolveWandMapForViewer(
+              wandFallback.slug,
+              targetMapSlug,
+              wandFallback.name,
+            ).catch(() => null);
+            if (fetchId !== activeFetchIdRef.current) {return;}
+            if (wandRes?.mapData) {
+              if (wandRes.availableMaps.length > 0) {
+                setAvailableMaps(wandRes.availableMaps);
+              }
+              if (wandRes.resolvedMapSlug && wandRes.resolvedMapSlug !== activeMapSlug) {
+                setActiveMapSlug(wandRes.resolvedMapSlug);
+              }
+              setLoadedMapData(wandRes.mapData);
+              setIsLoading(false);
+              return;
+            }
+          }
+
           throw new Error(
-            `Map '${targetMapSlug}' for game '${cleanGameSlug}' not found.`,
+            `No interactive map found for '${gameTitle || cleanGameSlug}'.`,
           );
         }
 
@@ -931,8 +1241,8 @@ function MapOverlayContent() {
         if (mapHtml) {
           const mapDataMatch =
             mapHtml.match(
-              /window\.mapData\s*=\s*(\{[\s\S]*?\});(?:\s*window\.|\s*<\/script>)/,
-            ) || mapHtml.match(/window\.mapData\s*=\s*(\{[\s\S]*?\});/);
+              /(?:window\.|var\s+|let\s+|const\s+)mapData\s*=\s*(\{[\s\S]*?\});(?:\s*window\.|\s*<\/script>)/,
+            ) || mapHtml.match(/(?:window\.|var\s+|let\s+|const\s+)mapData\s*=\s*(\{[\s\S]*?\});/);
           if (mapDataMatch) {
             try {
               htmlMapData = JSON.parse(mapDataMatch[1]);
@@ -947,8 +1257,34 @@ function MapOverlayContent() {
         }
 
         if (!rawData && !hadOfflineData) {
+          const wandFallback = await findWandFallbackForGame(
+            cleanGameSlug,
+            gameTitle || currentMapItem?.game_title,
+            KNOWN_GAME_ALIASES[cleanGameSlug] || [],
+          ).catch(() => null);
+
+          if (wandFallback) {
+            const wandRes = await resolveWandMapForViewer(
+              wandFallback.slug,
+              targetMapSlug,
+              wandFallback.name,
+            ).catch(() => null);
+            if (fetchId !== activeFetchIdRef.current) {return;}
+            if (wandRes?.mapData) {
+              if (wandRes.availableMaps.length > 0) {
+                setAvailableMaps(wandRes.availableMaps);
+              }
+              if (wandRes.resolvedMapSlug && wandRes.resolvedMapSlug !== activeMapSlug) {
+                setActiveMapSlug(wandRes.resolvedMapSlug);
+              }
+              setLoadedMapData(wandRes.mapData);
+              setIsLoading(false);
+              return;
+            }
+          }
+
           throw new Error(
-            `Failed to load map data for '${cleanGameSlug}'. Please check internet connection or download map for offline use.`,
+            `Failed to load map data for '${cleanGameSlug}'. Please check your internet connection and try again.`,
           );
         }
 
@@ -974,8 +1310,8 @@ function MapOverlayContent() {
           }
 
           const urlMatch =
-            mapHtml.match(/const\\s+MARKER_IMAGES_URL\\s*=\\s*['"]([^'"]+)['"]/) ||
-            mapHtml.match(/MARKER_IMAGES_URL\\s*=\\s*['"]([^'"]+)['"]/);
+            mapHtml.match(/const\s+MARKER_IMAGES_URL\s*=\s*['"]([^'"]+)['"]/) ||
+            mapHtml.match(/MARKER_IMAGES_URL\s*=\s*['"]([^'"]+)['"]/);
           if (urlMatch) {
             extractedMarkerUrl = urlMatch[1];
           }
@@ -1183,47 +1519,6 @@ function MapOverlayContent() {
           })),
         };
 
-        // Only pre-cache map.json if not already offline ready
-        isMapOfflineReady(cleanGameSlug, targetMapSlug).then(async (ready) => {
-          if (!ready) {
-            saveOfflineMapData(cleanGameSlug, targetMapSlug, finalMapData).catch(
-              () => {},
-            );
-          } else {
-            // Auto-repair offline maps that were previously saved with 0 locations
-            const localData = await getOfflineMapData(cleanGameSlug, targetMapSlug);
-            const localLocsCount = Array.isArray(localData?.locations) ? localData.locations.length : 0;
-            const finalLocs = finalMapData.locations || [];
-            if (localLocsCount === 0 && finalLocs.length > 0) {
-              const repairedData = {
-                ...localData,
-                locations: finalLocs,
-                categories: (finalMapData.categories && finalMapData.categories.length > 0) ? finalMapData.categories : localData.categories,
-                groups: (finalMapData.groups && finalMapData.groups.length > 0) ? finalMapData.groups : localData.groups,
-                regions: (finalMapData.regions && finalMapData.regions.length > 0) ? finalMapData.regions : localData.regions,
-                mapConfig: {
-                  ...(localData.mapConfig || {}),
-                  ...(finalMapData.mapConfig || {}),
-                },
-              };
-              saveOfflineMapData(cleanGameSlug, targetMapSlug, repairedData).catch(() => {});
-            }
-          }
-        });
-
-        if (mapConfig.markerImagesUrl) {
-          fetchAndCacheOfflineAsset(
-            `sprite_${cleanGameSlug}`,
-            mapConfig.markerImagesUrl,
-          ).catch(() => {});
-        }
-        if (mapConfig.icomoonUrl) {
-          fetchAndCacheOfflineAsset(
-            `font_icomoon_${cleanGameSlug}`,
-            mapConfig.icomoonUrl,
-          ).catch(() => {});
-        }
-
         if (fetchId === activeFetchIdRef.current) {
           setLoadedMapData(finalMapData);
           setIsLoading(false);
@@ -1280,195 +1575,122 @@ function MapOverlayContent() {
     <>
       <style>{`
         html, body, #__next {
-          background: #07080b !important;
-          background-color: #07080b !important;
+          background: transparent !important;
+          background-color: transparent !important;
           overflow: hidden !important;
           margin: 0 !important;
           padding: 0 !important;
         }
       `}</style>
 
-      {/* Root Window Container */}
+      {/* Full-Screen Translucent In-Game HUD Backdrop */}
       <Box
         style={{
           width: "100vw",
           height: "100vh",
           display: "flex",
           flexDirection: "column",
-          backgroundColor: "#07080b",
+          backgroundColor: "rgba(6, 9, 16, 0.76)",
+          backdropFilter: "blur(18px)",
+          WebkitBackdropFilter: "blur(18px)",
           overflow: "hidden",
           position: "relative",
           userSelect: "none",
-          border: isMaximized ? "none" : "1px solid rgba(255, 255, 255, 0.12)",
-          borderRadius: isMaximized ? 0 : 8,
-          boxShadow: "0 8px 32px rgba(0, 0, 0, 0.85)",
         }}
       >
-        {/* Resize Edge Handles (active when not maximized) */}
-        {!isMaximized && (
-          <>
-            <Box
-              data-tauri-drag-region="false"
-              onMouseDown={(e) => handleResize(e, "North")}
-              style={{
-                position: "absolute",
-                top: 0,
-                left: 16,
-                right: 16,
-                height: 8,
-                cursor: "ns-resize",
-                zIndex: 9999,
-              }}
-            />
-            <Box
-              data-tauri-drag-region="false"
-              onMouseDown={(e) => handleResize(e, "South")}
-              style={{
-                position: "absolute",
-                bottom: 0,
-                left: 16,
-                right: 16,
-                height: 8,
-                cursor: "ns-resize",
-                zIndex: 9999,
-              }}
-            />
-            <Box
-              data-tauri-drag-region="false"
-              onMouseDown={(e) => handleResize(e, "West")}
-              style={{
-                position: "absolute",
-                top: 16,
-                bottom: 16,
-                left: 0,
-                width: 8,
-                cursor: "ew-resize",
-                zIndex: 9999,
-              }}
-            />
-            <Box
-              data-tauri-drag-region="false"
-              onMouseDown={(e) => handleResize(e, "East")}
-              style={{
-                position: "absolute",
-                top: 16,
-                bottom: 16,
-                right: 0,
-                width: 8,
-                cursor: "ew-resize",
-                zIndex: 9999,
-              }}
-            />
-            <Box
-              data-tauri-drag-region="false"
-              onMouseDown={(e) => handleResize(e, "NorthWest")}
-              style={{
-                position: "absolute",
-                top: 0,
-                left: 0,
-                width: 16,
-                height: 16,
-                cursor: "nwse-resize",
-                zIndex: 10000,
-              }}
-            />
-            <Box
-              data-tauri-drag-region="false"
-              onMouseDown={(e) => handleResize(e, "NorthEast")}
-              style={{
-                position: "absolute",
-                top: 0,
-                right: 0,
-                width: 16,
-                height: 16,
-                cursor: "nesw-resize",
-                zIndex: 10000,
-              }}
-            />
-            <Box
-              data-tauri-drag-region="false"
-              onMouseDown={(e) => handleResize(e, "SouthWest")}
-              style={{
-                position: "absolute",
-                bottom: 0,
-                left: 0,
-                width: 16,
-                height: 16,
-                cursor: "nesw-resize",
-                zIndex: 10000,
-              }}
-            />
-            <Box
-              data-tauri-drag-region="false"
-              onMouseDown={(e) => handleResize(e, "SouthEast")}
-              style={{
-                position: "absolute",
-                bottom: 0,
-                right: 0,
-                width: 16,
-                height: 16,
-                cursor: "nwse-resize",
-                zIndex: 10000,
-              }}
-            />
-          </>
-        )}
-
-        {/* Standard Fixed Top Bar */}
+        {/* Top Translucent HUD Bar */}
         <Box
-          data-tauri-drag-region
-          onMouseDown={handleStartDrag}
           style={{
-            height: 40,
-            minHeight: 40,
-            backgroundColor: "#0c0f16",
+            height: 44,
+            minHeight: 44,
+            backgroundColor: "rgba(10, 14, 24, 0.78)",
+            backdropFilter: "blur(16px)",
+            WebkitBackdropFilter: "blur(16px)",
             borderBottom: "1px solid rgba(255, 255, 255, 0.08)",
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
-            padding: "0 10px",
+            padding: "0 16px",
             zIndex: 1000,
             position: "relative",
-            gap: 6,
-            cursor: "grab",
+            gap: 8,
           }}
         >
-          {/* Draggable Grip Region */}
+          {/* HUD Brand Pill */}
           <Box
-            data-tauri-drag-region
-            onMouseDown={handleStartDrag}
             style={{
               display: "flex",
               alignItems: "center",
-              gap: 6,
-              cursor: "grab",
+              gap: 8,
               height: "100%",
               overflow: "hidden",
-              marginRight: 2,
+              marginRight: 4,
               flexShrink: 0,
             }}
           >
-            <GripHorizontal
-              size={14}
-              color="#8892b0"
-              style={{ pointerEvents: "none", flexShrink: 0 }}
+            <Box
+              style={{
+                width: 8,
+                height: 8,
+                borderRadius: "50%",
+                backgroundColor: "#22c55e",
+                boxShadow: "0 0 8px #22c55e",
+                flexShrink: 0,
+              }}
             />
             <Text
-              size="10.5px"
+              size="11px"
               fw={800}
               style={{
-                letterSpacing: 0.8,
+                letterSpacing: 1.1,
                 textTransform: "uppercase",
                 fontFamily: "'Oswald', 'Arial Narrow', sans-serif",
-                color: "#94a3b8",
+                color: "#e2e8f0",
                 whiteSpace: "nowrap",
                 pointerEvents: "none",
                 flexShrink: 0,
               }}
             >
-              OVERLAY
+              IN-GAME OVERLAY
             </Text>
           </Box>
+
+          {/* Mode Switcher Pills (Hub / Map / Browser) */}
+          <Group gap={4} data-tauri-drag-region="false" style={{ flexShrink: 0 }}>
+            <Tooltip label="Overlay Hub (Alt+H / LB+RB)" withArrow>
+              <ActionIcon
+                size="sm"
+                variant={overlayMode === "hub" ? "filled" : "subtle"}
+                color={overlayMode === "hub" ? "blue" : "gray"}
+                onClick={() => switchOverlayMode("hub")}
+                style={{ cursor: "pointer" }}
+              >
+                <Home size={12} />
+              </ActionIcon>
+            </Tooltip>
+            <Tooltip label="Interactive Map (M)" withArrow>
+              <ActionIcon
+                size="sm"
+                variant={overlayMode === "map" ? "filled" : "subtle"}
+                color={overlayMode === "map" ? "red" : "gray"}
+                onClick={() => switchOverlayMode("map")}
+                style={{ cursor: "pointer" }}
+              >
+                <MapIcon size={12} />
+              </ActionIcon>
+            </Tooltip>
+            <Tooltip label="Web Browser (B)" withArrow>
+              <ActionIcon
+                size="sm"
+                variant={overlayMode === "browser" ? "filled" : "subtle"}
+                color={overlayMode === "browser" ? "teal" : "gray"}
+                onClick={() => switchOverlayMode("browser")}
+                style={{ cursor: "pointer" }}
+              >
+                <Globe size={12} />
+              </ActionIcon>
+            </Tooltip>
+          </Group>
 
           {/* Game Selector Menu (Change overlay to one of the installed games) */}
           <Menu shadow="xl" width={280} position="bottom-start" withinPortal>
@@ -1674,7 +1896,7 @@ function MapOverlayContent() {
           </Menu>
 
           {/* Map Selector Dropdown (Sub-maps for current game) */}
-          {allAvailableMaps.length > 0 && (
+          {allAvailableMaps.length > 1 && (
             <Menu shadow="md" width={220} position="bottom-end" withinPortal>
               <Menu.Target>
                 <UnstyledButton
@@ -1764,14 +1986,11 @@ function MapOverlayContent() {
             </Menu>
           )}
 
-          {/* Draggable Header Middle Region (Spans entire available space across the title bar) */}
+          {/* Header Spacer */}
           <Box
-            data-tauri-drag-region
-            onMouseDown={handleStartDrag}
             style={{
               flex: 1,
               height: "100%",
-              cursor: "grab",
               minWidth: 40,
             }}
           />
@@ -1782,96 +2001,481 @@ function MapOverlayContent() {
             style={{ flexShrink: 0, marginLeft: "auto" }}
             data-tauri-drag-region="false"
           >
-            {/* Always-on-Top Pin */}
-            <Tooltip
-              label={
-                isPinned ? "Always On Top: Pinned" : "Always On Top: Unpinned"
-              }
-              withArrow
-            >
-              <ActionIcon
-                size="sm"
-                variant={isPinned ? "filled" : "subtle"}
-                color={isPinned ? "blue" : "gray"}
-                onClick={toggleAlwaysOnTop}
-                data-tauri-drag-region="false"
-                title="Toggle Always On Top"
+            {hudClock && (
+              <Text
+                size="xs"
+                fw={700}
                 style={{
-                  cursor: "pointer",
-                  color: isPinned ? "#ffffff" : "#cbd5e1",
+                  color: "#cbd5e1",
+                  fontVariantNumeric: "tabular-nums",
+                  marginRight: 6,
                 }}
               >
-                {isPinned ? (
-                  <Pin size={12} color="#ffffff" />
+                {hudClock}
+              </Text>
+            )}
+
+            {/* Expand/Collapse Panel Size */}
+            {overlayMode !== "hub" && (
+              <ActionIcon
+                size="sm"
+                variant="subtle"
+                color="gray"
+                onClick={handleToggleMaximize}
+                data-tauri-drag-region="false"
+                title={isMaximized ? "Restore Panel Size" : "Expand Panel"}
+                style={{
+                  cursor: "pointer",
+                  color: "#cbd5e1",
+                }}
+              >
+                {isMaximized ? (
+                  <Minimize2 size={11} color="#cbd5e1" />
                 ) : (
-                  <PinOff size={12} color="#cbd5e1" />
+                  <Maximize2 size={11} color="#cbd5e1" />
                 )}
               </ActionIcon>
-            </Tooltip>
+            )}
 
-            {/* Minimize Window */}
-            <ActionIcon
-              size="sm"
-              variant="subtle"
-              color="gray"
-              onClick={handleMinimize}
-              data-tauri-drag-region="false"
-              title="Minimize"
-              style={{
-                cursor: "pointer",
-                color: "#cbd5e1",
-              }}
-            >
-              <Minus size={12} color="#cbd5e1" />
-            </ActionIcon>
-
-            {/* Maximize Window */}
-            <ActionIcon
-              size="sm"
-              variant="subtle"
-              color="gray"
-              onClick={handleToggleMaximize}
-              data-tauri-drag-region="false"
-              title="Maximize"
-              style={{
-                cursor: "pointer",
-                color: "#cbd5e1",
-              }}
-            >
-              {isMaximized ? (
-                <Minimize2 size={11} color="#cbd5e1" />
-              ) : (
-                <Maximize2 size={11} color="#cbd5e1" />
-              )}
-            </ActionIcon>
-
-            {/* Close Window */}
-            <ActionIcon
-              size="sm"
-              variant="subtle"
+            {/* Resume Game / Close Overlay */}
+            <Button
+              size="compact-xs"
+              variant="light"
               color="red"
+              leftSection={<X size={12} />}
               onClick={handleClose}
               data-tauri-drag-region="false"
-              title="Close Overlay"
-              style={{
-                cursor: "pointer",
-                color: "#f87171",
-              }}
+              title="Resume Game (Esc / B)"
+              style={{ cursor: "pointer" }}
             >
-              <X size={12} color="#f87171" />
-            </ActionIcon>
+              Resume Game
+            </Button>
           </Group>
         </Box>
 
-        {/* Main Map Viewer Canvas */}
+        {/* Main Overlay Body (Hub / Map / Browser) */}
         <Box
+          onClick={() => {
+            if (overlayMode === "hub") {
+              handleClose();
+            }
+          }}
           style={{
             flex: 1,
             position: "relative",
             overflow: "hidden",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: overlayMode === "hub" ? 24 : isMaximized ? 6 : 20,
           }}
         >
-          {isLoading ? (
+          {overlayMode === "hub" ? (
+            <Stack
+              align="center"
+              justify="space-between"
+              style={{
+                width: "100%",
+                height: "100%",
+                maxWidth: 680,
+                paddingTop: 28,
+                paddingBottom: 12,
+              }}
+            >
+              <Box />
+              <Stack
+                align="center"
+                gap="lg"
+                onClick={(e) => e.stopPropagation()}
+                style={{
+                  width: "100%",
+                  padding: "28px 28px 24px",
+                  borderRadius: 18,
+                  backgroundColor: "rgba(10, 14, 24, 0.72)",
+                  backdropFilter: "blur(20px)",
+                  WebkitBackdropFilter: "blur(20px)",
+                  border: "1px solid rgba(255, 255, 255, 0.12)",
+                  boxShadow: "0 24px 72px rgba(0, 0, 0, 0.65)",
+                }}
+              >
+                <Stack align="center" gap={4}>
+                  <Badge variant="dot" color="green" size="sm">
+                    RUNNING GAME
+                  </Badge>
+                  <Text size="xl" fw={800} c="white" ta="center">
+                    {gameTitle || cleanGameSlug || "Game Overlay"}
+                  </Text>
+                  <Text size="xs" c="dimmed" ta="center">
+                    Choose an overlay tool or click outside to return to game
+                  </Text>
+                </Stack>
+
+                <Group grow gap="md" style={{ width: "100%" }}>
+                  <UnstyledButton
+                    onClick={() => switchOverlayMode("map")}
+                    onMouseEnter={() => setHubSelectedIdx(0)}
+                    style={{
+                      padding: 22,
+                      borderRadius: 14,
+                      backgroundColor:
+                        hubSelectedIdx === 0
+                          ? "rgba(220, 38, 38, 0.2)"
+                          : "rgba(15, 23, 42, 0.6)",
+                      border:
+                        hubSelectedIdx === 0
+                          ? "2px solid #ef4444"
+                          : "1px solid rgba(255, 255, 255, 0.1)",
+                      boxShadow:
+                        hubSelectedIdx === 0
+                          ? "0 0 24px rgba(239, 68, 68, 0.25)"
+                          : "none",
+                      transition: "all 0.15s ease",
+                      display: "flex",
+                      flexDirection: "column",
+                      alignItems: "center",
+                      gap: 10,
+                      textAlign: "center",
+                    }}
+                  >
+                    <Box
+                      style={{
+                        width: 48,
+                        height: 48,
+                        borderRadius: 12,
+                        backgroundColor: "rgba(239, 68, 68, 0.22)",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                    >
+                      <MapIcon size={24} color="#f87171" />
+                    </Box>
+                    <Text fw={700} size="md" c="white">
+                      Interactive Map
+                    </Text>
+                    <Text size="xs" c="dimmed">
+                      Explore collectibles, locations & pins
+                    </Text>
+                    <Badge size="xs" variant="outline" color="red">
+                      Key: M / 1 · Pad: X
+                    </Badge>
+                  </UnstyledButton>
+
+                  <UnstyledButton
+                    onClick={() => switchOverlayMode("browser")}
+                    onMouseEnter={() => setHubSelectedIdx(1)}
+                    style={{
+                      padding: 22,
+                      borderRadius: 14,
+                      backgroundColor:
+                        hubSelectedIdx === 1
+                          ? "rgba(20, 184, 166, 0.2)"
+                          : "rgba(15, 23, 42, 0.6)",
+                      border:
+                        hubSelectedIdx === 1
+                          ? "2px solid #14b8a6"
+                          : "1px solid rgba(255, 255, 255, 0.1)",
+                      boxShadow:
+                        hubSelectedIdx === 1
+                          ? "0 0 24px rgba(20, 184, 166, 0.25)"
+                          : "none",
+                      transition: "all 0.15s ease",
+                      display: "flex",
+                      flexDirection: "column",
+                      alignItems: "center",
+                      gap: 10,
+                      textAlign: "center",
+                    }}
+                  >
+                    <Box
+                      style={{
+                        width: 48,
+                        height: 48,
+                        borderRadius: 12,
+                        backgroundColor: "rgba(20, 184, 166, 0.22)",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                    >
+                      <Globe size={24} color="#2dd4bf" />
+                    </Box>
+                    <Text fw={700} size="md" c="white">
+                      Web Browser
+                    </Text>
+                    <Text size="xs" c="dimmed">
+                      Search guides, wikis & walkthroughs
+                    </Text>
+                    <Badge size="xs" variant="outline" color="teal">
+                      Key: B / 2 · Pad: Y
+                    </Badge>
+                  </UnstyledButton>
+                </Group>
+              </Stack>
+
+              <Group
+                gap="md"
+                px={16}
+                py={8}
+                onClick={(e) => e.stopPropagation()}
+                style={{
+                  borderRadius: 999,
+                  backgroundColor: "rgba(10, 14, 24, 0.72)",
+                  backdropFilter: "blur(12px)",
+                  border: "1px solid rgba(255, 255, 255, 0.08)",
+                }}
+              >
+                <Text size="11px" c="dimmed">
+                  <strong style={{ color: "#e2e8f0" }}>Arrows / D-Pad</strong> Navigate
+                </Text>
+                <Text size="11px" c="dimmed">
+                  <strong style={{ color: "#e2e8f0" }}>Enter / A</strong> Open
+                </Text>
+                <Text size="11px" c="dimmed">
+                  <strong style={{ color: "#e2e8f0" }}>Shift+Tab / Select+Options</strong> Toggle Overlay
+                </Text>
+                <Text size="11px" c="dimmed">
+                  <strong style={{ color: "#e2e8f0" }}>Esc / B</strong> Resume Game
+                </Text>
+              </Group>
+            </Stack>
+          ) : isPanelMinimized ? (
+            <Box
+              style={{
+                width: "100%",
+                height: "100%",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "flex-end",
+                paddingBottom: 18,
+              }}
+              onClick={() => handleClose()}
+            >
+              <Group
+                gap="sm"
+                px={16}
+                py={10}
+                onClick={(e) => e.stopPropagation()}
+                style={{
+                  borderRadius: 14,
+                  backgroundColor: "rgba(12, 17, 29, 0.9)",
+                  backdropFilter: "blur(16px)",
+                  border: "1px solid rgba(255, 255, 255, 0.14)",
+                  boxShadow: "0 14px 36px rgba(0, 0, 0, 0.65)",
+                }}
+              >
+                {overlayMode === "map" ? (
+                  <MapIcon size={16} color="#f87171" />
+                ) : (
+                  <Globe size={16} color="#2dd4bf" />
+                )}
+                <Text size="xs" fw={700} c="white">
+                  {overlayMode === "map"
+                    ? `Interactive Map${gameTitle ? ` · ${gameTitle}` : ""}`
+                    : "Web Browser"}
+                </Text>
+                <Button
+                  size="compact-xs"
+                  variant="light"
+                  color={overlayMode === "map" ? "red" : "teal"}
+                  onClick={() => setIsPanelMinimized(false)}
+                >
+                  Restore
+                </Button>
+                <ActionIcon
+                  size="sm"
+                  variant="subtle"
+                  color="gray"
+                  title="Close Window"
+                  onClick={() => switchOverlayMode("hub")}
+                >
+                  <X size={13} />
+                </ActionIcon>
+              </Group>
+            </Box>
+          ) : (
+            <Box
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                width: isMaximized
+                  ? "100%"
+                  : panelSize
+                    ? panelSize.width
+                    : "88vw",
+                height: isMaximized
+                  ? "100%"
+                  : panelSize
+                    ? panelSize.height
+                    : "82vh",
+                transform: isMaximized
+                  ? "none"
+                  : `translate(${panelPos.x}px, ${panelPos.y}px)`,
+                borderRadius: isMaximized ? 8 : 14,
+                overflow: "hidden",
+                backgroundColor: "rgba(10, 14, 22, 0.94)",
+                border: "1px solid rgba(255, 255, 255, 0.16)",
+                boxShadow: "0 24px 72px rgba(0, 0, 0, 0.8)",
+                position: "relative",
+                display: "flex",
+                flexDirection: "column",
+              }}
+            >
+              {/* Floating Window Titlebar (Drag to move, Minimize, Maximize, Close) */}
+              <Group
+                justify="space-between"
+                px={12}
+                onMouseDown={handlePanelDragStart}
+                style={{
+                  height: 34,
+                  minHeight: 34,
+                  backgroundColor: "rgba(15, 21, 35, 0.96)",
+                  borderBottom: "1px solid rgba(255, 255, 255, 0.08)",
+                  cursor: isMaximized ? "default" : "grab",
+                  flexShrink: 0,
+                }}
+              >
+                <Group gap={8} style={{ pointerEvents: "none" }}>
+                  <GripHorizontal size={13} color="#64748b" />
+                  {overlayMode === "map" ? (
+                    <MapIcon size={13} color="#f87171" />
+                  ) : (
+                    <Globe size={13} color="#2dd4bf" />
+                  )}
+                  <Text size="xs" fw={700} c="#e2e8f0">
+                    {overlayMode === "map"
+                      ? `Interactive Map${gameTitle ? ` — ${gameTitle}` : ""}`
+                      : "Web Browser"}
+                  </Text>
+                </Group>
+                <Group gap={4}>
+                  <ActionIcon
+                    size="sm"
+                    variant="subtle"
+                    color="gray"
+                    title="Minimize Window"
+                    onClick={handleMinimizePanel}
+                  >
+                    <Minus size={12} color="#cbd5e1" />
+                  </ActionIcon>
+                  <ActionIcon
+                    size="sm"
+                    variant="subtle"
+                    color="gray"
+                    title={isMaximized ? "Restore Window" : "Maximize Window"}
+                    onClick={handleToggleMaximize}
+                  >
+                    {isMaximized ? (
+                      <Minimize2 size={11} color="#cbd5e1" />
+                    ) : (
+                      <Maximize2 size={11} color="#cbd5e1" />
+                    )}
+                  </ActionIcon>
+                  <ActionIcon
+                    size="sm"
+                    variant="subtle"
+                    color="red"
+                    title="Close Window (Back to Hub)"
+                    onClick={() => switchOverlayMode("hub")}
+                  >
+                    <X size={13} color="#f87171" />
+                  </ActionIcon>
+                </Group>
+              </Group>
+
+              <Box style={{ flex: 1, minHeight: 0, position: "relative" }}>
+                {overlayMode === "browser" ? (
+            <Flex direction="column" style={{ height: "100%", width: "100%", backgroundColor: "#0b0f19" }}>
+              <Group
+                gap={6}
+                px={10}
+                py={6}
+                style={{
+                  borderBottom: "1px solid #1e293b",
+                  backgroundColor: "#0f1523",
+                  flexShrink: 0,
+                }}
+              >
+                <ActionIcon
+                  size="sm"
+                  variant="subtle"
+                  color="gray"
+                  title="Back"
+                  onClick={() => {
+                    if (isTauriEnvironment()) {
+                      import("@tauri-apps/api/core").then(({ invoke }) => {
+                        invoke("eval_in_webview", { label: "overlay-browser", script: "history.back();" }).catch(() => {});
+                      });
+                    }
+                  }}
+                >
+                  <ArrowLeft size={13} />
+                </ActionIcon>
+                <ActionIcon
+                  size="sm"
+                  variant="subtle"
+                  color="gray"
+                  title="Forward"
+                  onClick={() => {
+                    if (isTauriEnvironment()) {
+                      import("@tauri-apps/api/core").then(({ invoke }) => {
+                        invoke("eval_in_webview", { label: "overlay-browser", script: "history.forward();" }).catch(() => {});
+                      });
+                    }
+                  }}
+                >
+                  <ArrowRight size={13} />
+                </ActionIcon>
+                <ActionIcon
+                  size="sm"
+                  variant="subtle"
+                  color="gray"
+                  title="Reload"
+                  onClick={() => {
+                    if (isTauriEnvironment()) {
+                      import("@tauri-apps/api/core").then(({ invoke }) => {
+                        invoke("eval_in_webview", { label: "overlay-browser", script: "location.reload();" }).catch(() => {});
+                      });
+                    }
+                  }}
+                >
+                  <RotateCcw size={13} />
+                </ActionIcon>
+                <TextInput
+                  size="xs"
+                  style={{ flex: 1 }}
+                  value={browserInputUrl}
+                  onChange={(e) => setBrowserInputUrl(e.currentTarget.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      handleBrowserNavigate();
+                    }
+                  }}
+                  placeholder="Enter URL or search..."
+                  styles={{
+                    input: {
+                      backgroundColor: "#070a12",
+                      borderColor: "#1e293b",
+                      color: "#e2e8f0",
+                      fontSize: 12,
+                    },
+                  }}
+                />
+                <Button size="xs" variant="light" color="teal" onClick={() => handleBrowserNavigate()}>
+                  Go
+                </Button>
+              </Group>
+              <Box ref={browserContainerRef} style={{ flex: 1, position: "relative", width: "100%" }}>
+                {!isTauriEnvironment() && (
+                  <iframe
+                    src={browserUrl}
+                    style={{ width: "100%", height: "100%", border: "none", backgroundColor: "#fff" }}
+                    title="Overlay Browser"
+                  />
+                )}
+              </Box>
+            </Flex>
+          ) : isLoading ? (
             <Center
               style={{
                 height: "100%",
@@ -1921,24 +2525,42 @@ function MapOverlayContent() {
               </Stack>
             </Center>
           ) : loadedMapData ? (
-            <MapViewer
-              mapData={loadedMapData}
-              storageKey={activeStorageKey}
-              gameSlug={gameSlug}
-              mapSlug={activeMapSlug}
-              gameTitle={gameTitle}
-              availableMaps={allAvailableMaps}
-              currentMapSlug={activeMapSlug}
-              minZoom={initialMinZoom}
-              maxZoom={initialMaxZoom}
-              isOverlay
-              isSidebarOpen={isSidebarOpen}
-              onSelectMap={handleSelectSubMap}
-              onToggleSidebar={() => setIsSidebarOpen((v) => !v)}
-              onCloseSidebar={() => setIsSidebarOpen(false)}
-              style={{ height: "100%", width: "100%" }}
-            />
-          ) : null}
+              <MapViewer
+                mapData={loadedMapData}
+                storageKey={activeStorageKey}
+                gameSlug={gameSlug}
+                mapSlug={activeMapSlug}
+                gameTitle={gameTitle}
+                availableMaps={allAvailableMaps}
+                currentMapSlug={activeMapSlug}
+                minZoom={initialMinZoom}
+                maxZoom={initialMaxZoom}
+                isOverlay
+                isSidebarOpen={isSidebarOpen}
+                onSelectMap={handleSelectSubMap}
+                onToggleSidebar={() => setIsSidebarOpen((v) => !v)}
+                onCloseSidebar={() => setIsSidebarOpen(false)}
+                style={{ height: "100%", width: "100%" }}
+              />
+            ) : null}
+              </Box>
+              {!isMaximized && (
+                <Box
+                  onMouseDown={handlePanelResizeStart}
+                  title="Resize Window"
+                  style={{
+                    position: "absolute",
+                    right: 0,
+                    bottom: 0,
+                    width: 16,
+                    height: 16,
+                    cursor: "nwse-resize",
+                    zIndex: 20,
+                  }}
+                />
+              )}
+            </Box>
+          )}
         </Box>
       </Box>
     </>

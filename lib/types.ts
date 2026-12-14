@@ -4,6 +4,7 @@ export type ActiveTab =
   | "repacks"
   | "steamrip"
   | "downloads"
+  | "social"
   | "controllers"
   | "settings"
   | "scanner";
@@ -102,7 +103,11 @@ export interface GameUpdateInfo {
   url?: string;
 }
 
-import { RepackMirrorGroup, RepackUpdateLink } from "./repackTypes";
+import {
+  RepackMirrorGroup,
+  RepackUpdateLink,
+  SteamAchievement,
+} from "./repackTypes";
 
 export interface Game {
   id: string;
@@ -157,6 +162,11 @@ export interface Game {
   steamripUploadDate?: string;
   ignoredUpdateDate?: string;
   isHypervisor?: boolean;
+  steamId?: number;
+  releaseType?: string;
+  gameFeatures?: string[];
+  systemRequirements?: Record<string, any>;
+  achievements?: SteamAchievement[];
 }
 
 export interface ScannedExecutable {

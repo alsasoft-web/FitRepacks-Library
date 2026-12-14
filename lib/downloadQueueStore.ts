@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { persist, createJSONStorage, StateStorage } from "zustand/middleware";
 
-import { getAppSetting, saveAppSetting, getDefaultDownloadDir } from "./db";
+import { getAppSetting, saveAppSetting, getDefaultDownloadDir, getTorrentSettings } from "./db";
 
 const pendingSaves = new Map<string, string>();
 let saveTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -104,12 +104,73 @@ export interface MagnetDownloadItem {
   directUrl?: string;
   destPath?: string;
   error?: string;
+  speedBytes?: number;
 }
 
 export function extractHashFromMagnet(url?: string): string {
   if (!url) {return "";}
   const match = url.match(/xt=urn:btih:([a-zA-Z0-9]+)/i);
   return match ? match[1].toLowerCase() : "";
+}
+
+function normalizeTitleForMatch(title?: string): string {
+  if (!title) {return "";}
+  return title
+    .replace(/\[.*?\]|\(.*?\)/g, " ")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "");
+}
+
+export function findDownloadForGame(
+  game: {
+    title?: string;
+    fitgirlTitle?: string;
+    steamripTitle?: string;
+    magnetLink?: string;
+    magnetLinks?: string[];
+  } | null | undefined,
+  magnetDownloads: MagnetDownloadItem[],
+): MagnetDownloadItem | undefined {
+  if (!game || magnetDownloads.length === 0) {return undefined;}
+
+  const gameHashes = new Set<string>();
+  const allMagnets = [
+    ...(game.magnetLink ? [game.magnetLink] : []),
+    ...(game.magnetLinks || []),
+  ];
+  for (const m of allMagnets) {
+    const h = extractHashFromMagnet(m);
+    if (h) {gameHashes.add(h);}
+  }
+
+  const gameTitles = [game.title, game.fitgirlTitle, game.steamripTitle]
+    .map(normalizeTitleForMatch)
+    .filter(Boolean);
+
+  let completedMatch: MagnetDownloadItem | undefined;
+  for (const dl of magnetDownloads) {
+    const dlHash = (
+      dl.infoHash || extractHashFromMagnet(dl.magnetUrl)
+    )?.toLowerCase();
+    const hashMatches = Boolean(dlHash && gameHashes.has(dlHash));
+    const dlNormTitle = normalizeTitleForMatch(dl.title);
+    const titleMatches = Boolean(
+      dlNormTitle &&
+        gameTitles.some(
+          (gt) => gt === dlNormTitle || (gt.length >= 6 && dlNormTitle.startsWith(gt)),
+        ),
+    );
+
+    if (hashMatches || titleMatches) {
+      if (dl.status !== "completed") {
+        return dl;
+      }
+      if (!completedMatch) {
+        completedMatch = dl;
+      }
+    }
+  }
+  return completedMatch;
 }
 
 export function isTorrentAlreadyInQueue(
@@ -197,6 +258,65 @@ interface DownloadQueueState {
       file_progress_bytes?: number[];
     }>;
   }) => void;
+}
+
+function getMaxActiveDownloads(): number {
+  const configured = getTorrentSettings().maxActiveDownloads;
+  return typeof configured === "number" && configured > 0 ? configured : 1;
+}
+
+export function getSelectedFileIndices(files?: QueuedFile[]): number[] | null {
+  if (!files || files.length === 0) {return null;}
+  const selectedIndices: number[] = [];
+  files.forEach((f, idx) => {
+    if (f.isSelected) {selectedIndices.push(idx);}
+  });
+  return selectedIndices.length < files.length ? selectedIndices : null;
+}
+
+export async function ensureTorrentRunning(
+  dl: Pick<MagnetDownloadItem, "id" | "infoHash" | "magnetUrl" | "downloadDir" | "files">,
+): Promise<string | undefined> {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+    return dl.infoHash;
+  }
+  const { invoke } = await import("@tauri-apps/api/core");
+  let resumed = false;
+  if (dl.infoHash) {
+    resumed = await invoke<boolean>("resume_torrent_download", {
+      infoHash: dl.infoHash,
+    });
+  }
+  if (resumed) {return dl.infoHash;}
+  if (!dl.magnetUrl) {return dl.infoHash;}
+
+  const newHash = await invoke<string>("start_torrent_download", {
+    magnetUrl: dl.magnetUrl,
+    downloadDir: dl.downloadDir || "C:\\Games\\Downloads",
+    selectedFileIndices: getSelectedFileIndices(dl.files),
+  });
+  if (newHash && newHash !== "list_only") {
+    useDownloadQueueStore.setState((prev) => ({
+      magnetDownloads: prev.magnetDownloads.map((item) =>
+        item.id === dl.id ? { ...item, infoHash: newHash } : item,
+      ),
+    }));
+    return newHash;
+  }
+  return dl.infoHash;
+}
+
+function formatBytesCompact(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(2)} KB`;
+  }
+  return `${bytes} B`;
 }
 
 export const useDownloadQueueStore = create<DownloadQueueState>()(
@@ -323,26 +443,10 @@ export const useDownloadQueueStore = create<DownloadQueueState>()(
 
         const id = `dl-${Date.now()}`;
         const activeCount = downloads.filter(
-          (d) => d.status === "downloading",
+          (d) => d.status === "downloading" || d.status === "checking",
         ).length;
 
-        // Check max concurrent torrents limit (default 1)
-        let maxLimit = 1;
-        try {
-          if (typeof window !== "undefined") {
-            const raw = localStorage.getItem("fitrepacks_torrent_settings");
-            if (raw) {
-              const parsed = JSON.parse(raw);
-              if (
-                typeof parsed.maxActiveDownloads === "number" &&
-                parsed.maxActiveDownloads > 0
-              ) {
-                maxLimit = parsed.maxActiveDownloads;
-              }
-            }
-          }
-        } catch {}
-
+        const maxLimit = getMaxActiveDownloads();
         const isExceeded = activeCount >= maxLimit;
         const initialStatus = isExceeded
           ? ("queued" as const)
@@ -447,9 +551,13 @@ export const useDownloadQueueStore = create<DownloadQueueState>()(
         })),
 
       syncFromLiveStats: (stats) => {
+        let shouldProcessQueue = false;
         set((state) => {
+          let anyChanged = false;
           const updatedMagnetDownloads = state.magnetDownloads.map((dl) => {
-            // Find matching live torrent by infoHash or clean title match
+            if (dl.kind === "direct") {return dl;}
+
+            // Find matching live torrent by infoHash or magnet hash
             const liveMatch = stats.torrents.find((t) => {
               if (
                 dl.infoHash &&
@@ -468,9 +576,6 @@ export const useDownloadQueueStore = create<DownloadQueueState>()(
 
             if (!liveMatch) {return dl;}
 
-            const isParentPaused =
-              dl.status === "paused" || liveMatch.status === "paused";
-
             const downloadedBytes = liveMatch.downloaded_bytes ?? 0;
             const totalBytes = liveMatch.total_bytes ?? 0;
             const isFullyFinished =
@@ -479,26 +584,49 @@ export const useDownloadQueueStore = create<DownloadQueueState>()(
                 totalBytes > 0 &&
                 downloadedBytes >= totalBytes);
 
+            // Preserve explicit queued/error state unless finished
+            if (dl.status === "queued" && !isFullyFinished) {
+              return dl;
+            }
+
             const isRehashing =
               liveMatch.status === "checking" ||
-              dl.status === "checking" ||
               (!isFullyFinished &&
                 (liveMatch.download_speed_bytes ?? 0) === 0 &&
                 (liveMatch.eta?.includes("Rehashing") ||
                   liveMatch.eta?.includes("Checking")));
 
-            const currentStatus = isFullyFinished
-              ? ("completed" as const)
-              : isRehashing
-                ? ("checking" as const)
-                : dl.status === "paused"
-                  ? ("paused" as const)
-                  : liveMatch.status === "paused"
-                    ? ("paused" as const)
-                    : ("downloading" as const);
+            const currentStatus: MagnetDownloadItem["status"] = isFullyFinished
+              ? "completed"
+              : liveMatch.status === "error"
+                ? "error"
+                : isRehashing
+                  ? "checking"
+                  : dl.status === "paused" || liveMatch.status === "paused"
+                    ? "paused"
+                    : "downloading";
 
+            const isParentPaused = currentStatus === "paused";
+
+            if (currentStatus === "completed" && dl.status !== "completed") {
+              shouldProcessQueue = true;
+            }
+
+            const nextProgress = Math.min(100, Math.max(0, liveMatch.progress_percent));
+            const nextEta = isRehashing ? "Rehashing / Checking..." : liveMatch.eta;
+
+            // Skip work if nothing meaningful changed for this item
+            let filesChanged = false;
             const updatedFiles = dl.files?.map((file, idx) => {
               if (!file.isSelected) {
+                if (
+                  file.status === "skipped" &&
+                  (file.downloadedBytes ?? 0) === 0 &&
+                  (file.progressPercent ?? 0) === 0
+                ) {
+                  return file;
+                }
+                filesChanged = true;
                 return {
                   ...file,
                   status: "skipped" as const,
@@ -519,8 +647,7 @@ export const useDownloadQueueStore = create<DownloadQueueState>()(
                 for (let j = 0; j < idx; j++) {
                   const prevFile = dl.files?.[j];
                   if (prevFile && prevFile.isSelected) {
-                    const prevBytes = prevFile.bytes || 0;
-                    remainingBytes = Math.max(0, remainingBytes - prevBytes);
+                    remainingBytes = Math.max(0, remainingBytes - (prevFile.bytes || 0));
                   }
                 }
                 const thisFileBytes = file.bytes || 0;
@@ -547,59 +674,107 @@ export const useDownloadQueueStore = create<DownloadQueueState>()(
 
               const fileStatus = isFileCompleted
                 ? ("completed" as const)
-                : !file.isSelected
-                  ? ("skipped" as const)
-                  : isRehashing
-                    ? ("checking" as const)
-                    : isParentPaused
-                      ? ("paused" as const)
-                      : liveMatch.status === "downloading"
-                        ? ("downloading" as const)
-                        : ("pending" as const);
+                : isRehashing
+                  ? ("checking" as const)
+                  : isParentPaused
+                    ? ("paused" as const)
+                    : liveMatch.status === "downloading"
+                      ? ("downloading" as const)
+                      : ("pending" as const);
 
-              const formattedDownloaded =
-                fileDownloadedBytes >= 1024 * 1024 * 1024
-                  ? `${(fileDownloadedBytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
-                  : fileDownloadedBytes >= 1024 * 1024
-                    ? `${(fileDownloadedBytes / (1024 * 1024)).toFixed(2)} MB`
-                    : fileDownloadedBytes >= 1024
-                      ? `${(fileDownloadedBytes / 1024).toFixed(2)} KB`
-                      : `${fileDownloadedBytes} B`;
+              const nextPct = isFileCompleted ? 100 : fileProgressPct;
+              if (
+                file.downloadedBytes === fileDownloadedBytes &&
+                file.status === fileStatus &&
+                file.progressPercent === nextPct
+              ) {
+                return file;
+              }
 
+              filesChanged = true;
               return {
                 ...file,
                 downloadedBytes: fileDownloadedBytes,
-                downloadedFormatted: formattedDownloaded,
-                progressPercent: isFileCompleted ? 100 : fileProgressPct,
+                downloadedFormatted: formatBytesCompact(fileDownloadedBytes),
+                progressPercent: nextPct,
                 status: fileStatus,
               };
             });
 
+            if (
+              !filesChanged &&
+              dl.infoHash === liveMatch.info_hash &&
+              dl.progress === nextProgress &&
+              dl.speed === liveMatch.download_speed_formatted &&
+              dl.uploadSpeed === liveMatch.upload_speed_formatted &&
+              dl.eta === nextEta &&
+              dl.downloaded === liveMatch.downloaded_formatted &&
+              dl.status === currentStatus &&
+              dl.peers === liveMatch.peers
+            ) {
+              return dl;
+            }
+
+            anyChanged = true;
             return {
               ...dl,
               infoHash: liveMatch.info_hash,
-              progress: Math.min(100, Math.max(0, liveMatch.progress_percent)),
+              progress: nextProgress,
               speed: liveMatch.download_speed_formatted,
               uploadSpeed: liveMatch.upload_speed_formatted,
-              eta: isRehashing ? "Rehashing / Checking..." : liveMatch.eta,
+              eta: nextEta,
               downloaded: liveMatch.downloaded_formatted,
               status: currentStatus,
               peers: liveMatch.peers,
-              files: updatedFiles || dl.files,
+              files: filesChanged ? updatedFiles : dl.files,
             };
           });
 
+          const activeDirect = updatedMagnetDownloads.filter(
+            (d) => d.kind === "direct" && d.status === "downloading",
+          );
+          const directDownBytes = activeDirect.reduce(
+            (acc, d) => acc + (d.speedBytes || 0),
+            0,
+          );
+          const totalDownBytes = stats.total_down_speed_bytes + directDownBytes;
+          const totalDownSpeed =
+            directDownBytes > 0
+              ? `${formatBytesCompact(totalDownBytes)}/s`
+              : stats.total_down_speed_formatted;
+          const activeCount = stats.active_downloads_count + activeDirect.length;
+
+          const statsChanged =
+            state.aggregateStats.totalDownSpeed !== totalDownSpeed ||
+            state.aggregateStats.totalUpSpeed !== stats.total_up_speed_formatted ||
+            state.aggregateStats.totalDownBytes !== totalDownBytes ||
+            state.aggregateStats.totalUpBytes !== stats.total_up_speed_bytes ||
+            state.aggregateStats.activeCount !== activeCount;
+
+          if (!anyChanged && !statsChanged) {
+            return state;
+          }
+
           return {
-            magnetDownloads: updatedMagnetDownloads,
-            aggregateStats: {
-              totalDownSpeed: stats.total_down_speed_formatted,
-              totalUpSpeed: stats.total_up_speed_formatted,
-              totalDownBytes: stats.total_down_speed_bytes,
-              totalUpBytes: stats.total_up_speed_bytes,
-              activeCount: stats.active_downloads_count,
-            },
+            ...(anyChanged ? { magnetDownloads: updatedMagnetDownloads } : {}),
+            ...(statsChanged
+              ? {
+                  aggregateStats: {
+                    totalDownSpeed,
+                    totalUpSpeed: stats.total_up_speed_formatted,
+                    totalDownBytes,
+                    totalUpBytes: stats.total_up_speed_bytes,
+                    activeCount,
+                  },
+                }
+              : {}),
           };
         });
+        if (shouldProcessQueue) {
+          setTimeout(() => {
+            checkAndProcessDownloadQueue();
+          }, 0);
+        }
       },
     }),
     {
@@ -612,6 +787,7 @@ export const useDownloadQueueStore = create<DownloadQueueState>()(
           // Reset live speed on disk write
           speed: "0.0 B/s",
           uploadSpeed: "0.0 B/s",
+          speedBytes: 0,
           peers: 0,
         })),
       }),
@@ -623,6 +799,19 @@ export const useDownloadQueueStore = create<DownloadQueueState>()(
 export async function resumeActiveDownloadsOnStartup(): Promise<void> {
   if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window))
     {return;}
+
+  if (!useDownloadQueueStore.persist.hasHydrated()) {
+    await new Promise<void>((resolve) => {
+      const unsub = useDownloadQueueStore.persist.onFinishHydration(() => {
+        unsub();
+        resolve();
+      });
+      setTimeout(() => {
+        unsub();
+        resolve();
+      }, 3000);
+    });
+  }
 
   const state = useDownloadQueueStore.getState();
 
@@ -650,44 +839,17 @@ export async function resumeActiveDownloadsOnStartup(): Promise<void> {
   }
 
   const activeDownloads = (dedupedDownloads || []).filter(
-    (dl) => dl.status === "downloading" && dl.magnetUrl,
+    (dl) =>
+      (dl.status === "downloading" || dl.status === "checking") &&
+      dl.magnetUrl,
   );
 
   if (activeDownloads.length === 0) {return;}
 
   try {
-    const { invoke } = await import("@tauri-apps/api/core");
     for (const dl of activeDownloads) {
-      const selectedIndices: number[] = [];
-      dl.files?.forEach((f, idx) => {
-        if (f.isSelected) {selectedIndices.push(idx);}
-      });
-
       try {
-        let resumed = false;
-        if (dl.infoHash) {
-          resumed = await invoke<boolean>("resume_torrent_download", {
-            infoHash: dl.infoHash,
-          });
-        }
-
-        if (!resumed) {
-          const infoHash = await invoke<string>("start_torrent_download", {
-            magnetUrl: dl.magnetUrl,
-            downloadDir: dl.downloadDir || "C:\\Games\\Downloads",
-            selectedFileIndices:
-              dl.files && selectedIndices.length < dl.files.length
-                ? selectedIndices
-                : null,
-          });
-          if (infoHash && infoHash !== "list_only") {
-            useDownloadQueueStore.setState((prev) => ({
-              magnetDownloads: prev.magnetDownloads.map((item) =>
-                item.id === dl.id ? { ...item, infoHash } : item,
-              ),
-            }));
-          }
-        }
+        await ensureTorrentRunning(dl);
       } catch (err) {
         console.warn(`Failed to auto-resume torrent ${dl.title}:`, err);
       }
@@ -697,81 +859,55 @@ export async function resumeActiveDownloadsOnStartup(): Promise<void> {
   }
 }
 
+let isProcessingQueue = false;
+
 /** Auto-process download queue based on max concurrent torrents setting */
 export async function checkAndProcessDownloadQueue(): Promise<void> {
   if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window))
     {return;}
-
-  let maxLimit = 1;
-  try {
-    const raw = localStorage.getItem("fitrepacks_torrent_settings");
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (
-        typeof parsed.maxActiveDownloads === "number" &&
-        parsed.maxActiveDownloads > 0
-      ) {
-        maxLimit = parsed.maxActiveDownloads;
-      }
-    }
-  } catch {}
-
-  const state = useDownloadQueueStore.getState();
-  const activeCount = state.magnetDownloads.filter(
-    (d) => d.status === "downloading",
-  ).length;
-
-  if (activeCount >= maxLimit) {return;}
-
-  const queuedItem = state.magnetDownloads.find(
-    (d) => d.status === "queued" && d.progress < 100 && d.magnetUrl,
-  );
-
-  if (!queuedItem) {return;}
+  if (isProcessingQueue) {return;}
+  isProcessingQueue = true;
 
   try {
-    const { invoke } = await import("@tauri-apps/api/core");
-    let resumed = false;
-    if (queuedItem.infoHash) {
-      resumed = await invoke<boolean>("resume_torrent_download", {
-        infoHash: queuedItem.infoHash,
-      });
-    }
+    const maxLimit = getMaxActiveDownloads();
+    while (true) {
+      const state = useDownloadQueueStore.getState();
+      const activeCount = state.magnetDownloads.filter(
+        (d) => d.status === "downloading" || d.status === "checking",
+      ).length;
 
-    if (!resumed && queuedItem.magnetUrl) {
-      const selectedIndices: number[] = [];
-      queuedItem.files?.forEach((f, idx) => {
-        if (f.isSelected) {selectedIndices.push(idx);}
-      });
-      const newHash = await invoke<string>("start_torrent_download", {
-        magnetUrl: queuedItem.magnetUrl,
-        downloadDir: queuedItem.downloadDir || "C:\\Games\\Downloads",
-        selectedFileIndices:
-          queuedItem.files && selectedIndices.length < queuedItem.files.length
-            ? selectedIndices
-            : null,
-      });
-      if (newHash && newHash !== "list_only") {
+      if (activeCount >= maxLimit) {break;}
+
+      const queuedItem = state.magnetDownloads.find(
+        (d) => d.status === "queued" && d.progress < 100 && d.magnetUrl,
+      );
+
+      if (!queuedItem) {break;}
+
+      // Mark downloading immediately to prevent duplicate pickup
+      useDownloadQueueStore.setState((prev) => ({
+        magnetDownloads: prev.magnetDownloads.map((item) =>
+          item.id === queuedItem.id
+            ? { ...item, status: "downloading" as const, eta: "Connecting..." }
+            : item,
+        ),
+      }));
+
+      try {
+        await ensureTorrentRunning(queuedItem);
+      } catch (err) {
+        console.warn("Failed to auto-start queued torrent:", err);
         useDownloadQueueStore.setState((prev) => ({
           magnetDownloads: prev.magnetDownloads.map((item) =>
             item.id === queuedItem.id
-              ? { ...item, infoHash: newHash, status: "downloading" as const }
+              ? { ...item, status: "error" as const, error: String(err) }
               : item,
           ),
         }));
-        return;
       }
     }
-
-    useDownloadQueueStore.setState((prev) => ({
-      magnetDownloads: prev.magnetDownloads.map((item) =>
-        item.id === queuedItem.id
-          ? { ...item, status: "downloading" as const }
-          : item,
-      ),
-    }));
-  } catch (err) {
-    console.warn("Failed to auto-start queued torrent:", err);
+  } finally {
+    isProcessingQueue = false;
   }
 }
 export async function toggleAllDownloadsPause(): Promise<void> {
@@ -781,61 +917,79 @@ export async function toggleAllDownloadsPause(): Promise<void> {
   );
   if (incomplete.length === 0) {return;}
 
-  const hasActive = incomplete.some((d) => d.status === "downloading");
+  const hasActive = incomplete.some(
+    (d) => d.status === "downloading" || d.status === "checking",
+  );
+  const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
-  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
+  try {
+    const invoke = isTauri
+      ? (await import("@tauri-apps/api/core")).invoke
+      : null;
+
+    if (hasActive) {
       for (const dl of incomplete) {
-        if (hasActive) {
-          // Pause everything
-          if (dl.status === "downloading") {
-            if (dl.infoHash) {
-              await invoke("pause_torrent_download", {
-                infoHash: dl.infoHash,
-              });
-            }
-            state.toggleMagnetPause(dl.id);
-          }
-        } else {
-          // Resume everything
-          let resumed = false;
-          if (dl.infoHash) {
-            resumed = await invoke<boolean>("resume_torrent_download", {
-              infoHash: dl.infoHash,
-            });
-          }
-          if (!resumed && dl.magnetUrl) {
-            const selectedIndices: number[] = [];
-            dl.files?.forEach((f, idx) => {
-              if (f.isSelected) {selectedIndices.push(idx);}
-            });
-            const newHash = await invoke<string>("start_torrent_download", {
-              magnetUrl: dl.magnetUrl,
-              downloadDir: dl.downloadDir || "C:\\Games\\Downloads",
-              selectedFileIndices:
-                dl.files && selectedIndices.length < dl.files.length
-                  ? selectedIndices
-                  : null,
-            });
-            if (newHash && newHash !== "list_only") {
-              useDownloadQueueStore.setState((prev) => ({
-                magnetDownloads: prev.magnetDownloads.map((item) =>
-                  item.id === dl.id ? { ...item, infoHash: newHash } : item,
-                ),
-              }));
+        if (dl.status === "downloading" || dl.status === "checking") {
+          if (invoke) {
+            if (dl.kind === "direct") {
+              await invoke("cancel_direct_download", { downloadId: dl.id }).catch(() => {});
+            } else if (dl.infoHash) {
+              await invoke("pause_torrent_download", { infoHash: dl.infoHash }).catch(() => {});
             }
           }
-          state.toggleMagnetPause(dl.id);
+          useDownloadQueueStore.setState((prev) => ({
+            magnetDownloads: prev.magnetDownloads.map((item) =>
+              item.id === dl.id
+                ? { ...item, status: "paused" as const, speed: "0.0 B/s", uploadSpeed: "0.0 B/s", speedBytes: 0 }
+                : item,
+            ),
+          }));
         }
       }
-    } catch (err) {
-      console.error("Failed to toggle all downloads pause/resume:", err);
+    } else {
+      const maxLimit = getMaxActiveDownloads();
+      let started = 0;
+      for (const dl of incomplete) {
+        if (dl.status !== "paused" && dl.status !== "error") {continue;}
+        if (dl.kind === "direct") {
+          if (dl.directUrl) {
+            await startDirectDownload({
+              title: dl.title,
+              url: dl.directUrl,
+              size: dl.size,
+              coverUrl: dl.coverUrl,
+              downloadDir: dl.downloadDir,
+            });
+          }
+          continue;
+        }
+        if (started < maxLimit) {
+          started += 1;
+          useDownloadQueueStore.setState((prev) => ({
+            magnetDownloads: prev.magnetDownloads.map((item) =>
+              item.id === dl.id
+                ? { ...item, status: "downloading" as const, eta: "Connecting...", error: undefined }
+                : item,
+            ),
+          }));
+          if (invoke) {
+            await ensureTorrentRunning(dl).catch((err) => {
+              console.warn("Failed to resume torrent:", err);
+            });
+          }
+        } else {
+          useDownloadQueueStore.setState((prev) => ({
+            magnetDownloads: prev.magnetDownloads.map((item) =>
+              item.id === dl.id
+                ? { ...item, status: "queued" as const, eta: "Queued" }
+                : item,
+            ),
+          }));
+        }
+      }
     }
-  } else {
-    for (const dl of incomplete) {
-      state.toggleMagnetPause(dl.id);
-    }
+  } catch (err) {
+    console.error("Failed to toggle all downloads pause/resume:", err);
   }
 }
 
@@ -898,6 +1052,7 @@ async function ensureDirectDownloadListener(): Promise<void> {
             downloaded: formatDirectBytes(p.downloaded_bytes),
             size: p.total_bytes ? formatDirectBytes(p.total_bytes) : item.size,
             speed: nextStatus === "downloading" ? `${formatDirectBytes(p.speed_bps)}/s` : "0 MB/s",
+            speedBytes: nextStatus === "downloading" ? p.speed_bps : 0,
             eta: etaText,
             status: nextStatus,
             destPath: p.dest_path || item.destPath,

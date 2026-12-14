@@ -15,6 +15,15 @@ export interface RepackUpdateLink {
   notes?: string;
 }
 
+export interface SteamAchievement {
+  name: string;
+  displayName: string;
+  description?: string;
+  icon?: string;
+  icongray?: string;
+  hidden?: boolean;
+}
+
 export interface RepackPost {
   id: string; // canonical slug / link key
   title: string;
@@ -33,10 +42,21 @@ export interface RepackPost {
   date: string;
   isRead: boolean;
   scrapedAt: string;
+  topWeeklyRank?: number;
   topMonthlyRank?: number;
   source?: string;
   topYearlyRank?: number;
   isHypervisor?: boolean;
+  currentVersion?: string;
+  releaseType?: string;
+  tags?: string[];
+  gameFeatures?: string[];
+  igdbId?: number | null;
+  igdbRating?: number | null;
+  releaseDate?: string | null;
+  systemRequirements?: { minimum: string; recommended: string } | null;
+  achievements?: SteamAchievement[];
+  steamId?: string;
 }
 
 /**

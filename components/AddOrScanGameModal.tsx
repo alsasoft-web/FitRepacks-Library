@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Game, IgdbGameMetadata, ScannedExecutable } from "../lib/types";
 import {
   parseScannedPath,
@@ -54,6 +54,7 @@ interface AddOrScanGameModalProps {
   onAddGame: (game: Game) => void;
   onImportGames: (games: Game[]) => void;
   initialTab?: "scan" | "manual";
+  initialDroppedPaths?: string[] | null;
 }
 
 export const AddOrScanGameModal: React.FC<AddOrScanGameModalProps> = ({
@@ -62,6 +63,7 @@ export const AddOrScanGameModal: React.FC<AddOrScanGameModalProps> = ({
   onAddGame,
   onImportGames,
   initialTab = "scan",
+  initialDroppedPaths = null,
 }) => {
   const [activeTab, setActiveTab] = useState<"scan" | "manual">(initialTab);
 
@@ -209,11 +211,30 @@ export const AddOrScanGameModal: React.FC<AddOrScanGameModalProps> = ({
     } catch {}
   };
 
-  const handleScan = async () => {
-    if (!folderPath.trim()) {return;}
-    const rawTarget = folderPath.trim();
-    saveLastScannedPath(rawTarget);
+  const enrichWithIgdb = (items: ScannedExecutable[]) => {
+    items.forEach(async (item) => {
+      try {
+        const matches = await searchIgdbMetadata(item.detectedGameTitle);
+        if (matches.length > 0) {
+          setScanResults((prev) =>
+            prev.map((r) =>
+              r.id === item.id && !r.igdbMatch
+                ? {
+                    ...r,
+                    igdbMatch: matches[0],
+                  }
+                : r,
+            ),
+          );
+        }
+      } catch {}
+    });
+  };
 
+  const processScanTargets = async (
+    targets: string[],
+    autoSelectAll: boolean,
+  ) => {
     setIsScanning(true);
     setScanResults([]);
     setSelectedScanIds(new Set());
@@ -221,56 +242,74 @@ export const AddOrScanGameModal: React.FC<AddOrScanGameModalProps> = ({
     setActiveEditingId(null);
 
     try {
-      let exePaths: string[] = [];
+      const seen = new Set<string>();
+      const collected: ScannedExecutable[] = [];
 
-      const scanned = await scanDirectory(rawTarget);
-      if (scanned && scanned.length > 0) {
-        exePaths = scanned.map((s) => s.path).filter(isLikelyGameExecutable);
-      } else if (rawTarget.toLowerCase().endsWith(".exe")) {
-        if (isLikelyGameExecutable(rawTarget)) {
-          exePaths = [rawTarget];
+      for (const rawTarget of targets) {
+        const trimmed = rawTarget.trim();
+        if (!trimmed) {continue;}
+
+        if (trimmed.toLowerCase().endsWith(".exe")) {
+          if (isLikelyGameExecutable(trimmed) || targets.length === 1) {
+            const key = trimmed.toLowerCase();
+            if (!seen.has(key)) {
+              seen.add(key);
+              collected.push(parseScannedPath(trimmed, trimmed));
+            }
+          }
+          continue;
+        }
+
+        const scanned = await scanDirectory(trimmed);
+        for (const entry of scanned) {
+          if (!isLikelyGameExecutable(entry.path)) {continue;}
+          const key = entry.path.toLowerCase();
+          if (!seen.has(key)) {
+            seen.add(key);
+            collected.push(parseScannedPath(entry.path, trimmed));
+          }
         }
       }
 
-      if (exePaths.length === 0) {
+      if (collected.length === 0) {
         setScanMessage(
-          `No valid game executable (.exe) files found in "${rawTarget}". Utility installers and crash reporters were ignored.`,
+          `No valid game executable (.exe) files found in "${targets.join(", ")}". Utility installers and crash reporters were ignored.`,
         );
         setIsScanning(false);
         return;
       }
 
-      const instantScannedItems = exePaths.map((p) =>
-        parseScannedPath(p, rawTarget),
+      setScanResults(collected);
+      setSelectedScanIds(
+        autoSelectAll || collected.length === 1
+          ? new Set(collected.map((item) => item.id))
+          : new Set(),
       );
-      setScanResults(instantScannedItems);
-      setSelectedScanIds(new Set());
       setIsScanning(false);
-
-      // Async background IGDB cover enrichment
-      instantScannedItems.forEach(async (item) => {
-        try {
-          const matches = await searchIgdbMetadata(item.detectedGameTitle);
-          if (matches.length > 0) {
-            setScanResults((prev) =>
-              prev.map((r) =>
-                r.id === item.id && !r.igdbMatch
-                  ? {
-                      ...r,
-                      igdbMatch: matches[0],
-                    }
-                  : r,
-              ),
-            );
-          }
-        } catch {}
-      });
+      enrichWithIgdb(collected);
     } catch (err) {
       setScanMessage(
         `Directory scan failed: ${err instanceof Error ? err.message : String(err)}`,
       );
       setIsScanning(false);
     }
+  };
+
+  useEffect(() => {
+    if (opened && initialDroppedPaths && initialDroppedPaths.length > 0) {
+      setActiveTab("scan");
+      if (initialDroppedPaths.length === 1) {
+        setFolderPath(initialDroppedPaths[0]);
+      }
+      void processScanTargets(initialDroppedPaths, true);
+    }
+  }, [opened, initialDroppedPaths]);
+
+  const handleScan = async () => {
+    if (!folderPath.trim()) {return;}
+    const rawTarget = folderPath.trim();
+    saveLastScannedPath(rawTarget);
+    await processScanTargets([rawTarget], false);
   };
 
   const toggleSelectScanItem = (id: string) => {
@@ -494,7 +533,7 @@ export const AddOrScanGameModal: React.FC<AddOrScanGameModalProps> = ({
             {scanResults.length > 0 && (
               <Group justify="space-between" align="center" px={4}>
                 <Checkbox
-                  label={`Select All (${scanResults.length} executables found)`}
+                  label={`Select All (${scanResults.length} ${scanResults.length === 1 ? "game" : "games"} found)`}
                   checked={
                     selectedScanIds.size === scanResults.length &&
                     scanResults.length > 0

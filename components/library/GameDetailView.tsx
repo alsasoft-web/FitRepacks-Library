@@ -22,6 +22,9 @@ import {
   extractGameVersion,
   isNewerVersion,
   compareReleaseSources,
+  evaluateGameUpdateStatus,
+  linkGameToFitGirl,
+  linkGameToSteamRIP,
 } from "../../lib/gameLinker";
 import { HoldToConfirmButton } from "../HoldToConfirmButton";
 import { SourceLinkerModal } from "./SourceLinkerModal";
@@ -31,6 +34,11 @@ import { RepackUpdateLink } from "../../lib/repackTypes";
 import { isLinuxPlatform } from "../../lib/linuxRunner";
 import { useGameMap } from "../../lib/gameMaps";
 import { MapViewerModal } from "../maps";
+import { GameRatingsChatSection } from "../social/GameRatingsChatSection";
+import {
+  useDownloadQueueStore,
+  findDownloadForGame,
+} from "../../lib/downloadQueueStore";
 import {
   Title,
   Text,
@@ -445,11 +453,11 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
         if (!game.installedVersion) {
           detectInstalledGameVersion(game.exePath).then((detected) => {
             if (detected) {
-              const updated = {
+              const updated = evaluateGameUpdateStatus({
                 ...game,
                 installedVersion: detected,
                 version: game.version || detected,
-              };
+              });
               setCurrentGame(updated);
               updateGameInStorage(updated);
               if (onGameUpdated) {onGameUpdated(updated);}
@@ -516,6 +524,52 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
     (currentGame.gameUpdates?.length || 0);
   const primaryMagnet = magnetLinks[0]?.url || null;
 
+  const activeDownload = useDownloadQueueStore(
+    React.useCallback(
+      (s) =>
+        findDownloadForGame(
+          {
+            ...currentGame,
+            magnetLinks: magnetLinks.map((m) => m.url),
+          },
+          s.magnetDownloads,
+        ),
+      [currentGame, magnetLinks],
+    ),
+  );
+
+  const handleQuickLinkSource = async (source: "fitgirl" | "steamrip") => {
+    if (isLinking) {return;}
+    setIsLinking(true);
+    setLinkMessage(null);
+    try {
+      const res =
+        source === "fitgirl"
+          ? await linkGameToFitGirl(currentGame)
+          : await linkGameToSteamRIP(currentGame);
+      if (res.success) {
+        setCurrentGame(res.game);
+        if (onGameUpdated) {onGameUpdated(res.game);}
+        setLinkMessage({
+          type: "success",
+          text: `Linked ${source === "fitgirl" ? "FitGirl" : "SteamRIP"} successfully!`,
+        });
+      } else {
+        setLinkMessage({
+          type: "info",
+          text: `No exact ${source === "fitgirl" ? "FitGirl" : "SteamRIP"} match found. Use "Link Sources" to search manually.`,
+        });
+      }
+    } catch {
+      setLinkMessage({
+        type: "error",
+        text: `Failed to link ${source === "fitgirl" ? "FitGirl" : "SteamRIP"}.`,
+      });
+    } finally {
+      setIsLinking(false);
+    }
+  };
+
   const handleBrowseExe = async () => {
     try {
       if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
@@ -540,7 +594,7 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
     if (cleanExe && !detectedVersion) {
       detectedVersion = await detectInstalledGameVersion(cleanExe);
     }
-    const updatedGame: Game = {
+    const updatedGame = evaluateGameUpdateStatus({
       ...currentGame,
       exePath: cleanExe,
       isInstalled: Boolean(cleanExe),
@@ -548,7 +602,7 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
       installDirectory: cleanExe.includes("\\")
         ? cleanExe.substring(0, cleanExe.lastIndexOf("\\"))
         : currentGame.installDirectory,
-    };
+    });
     updateGameInStorage(updatedGame);
     setCurrentGame(updatedGame);
     if (onGameUpdated) {onGameUpdated(updatedGame);}
@@ -759,25 +813,31 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
   };
 
   const hasFitgirlUpdate = Boolean(
-    currentGame.installedLastModified &&
-    currentGame.fitgirlUploadDate &&
     !isIgnored(currentGame.fitgirlUploadDate) &&
-    !isGameUpToDateByDate(
-      currentGame.installedLastModified,
-      currentGame.fitgirlUploadDate,
-      10,
-    ),
+    ((installedVer && fitgirlVer && isNewerVersion(installedVer, fitgirlVer)) ||
+      (!installedVer &&
+        currentGame.installedLastModified &&
+        currentGame.fitgirlUploadDate &&
+        !isGameUpToDateByDate(
+          currentGame.installedLastModified,
+          currentGame.fitgirlUploadDate,
+          10,
+        ))),
   );
 
   const hasSteamripUpdate = Boolean(
-    currentGame.installedLastModified &&
-    currentGame.steamripUploadDate &&
     !isIgnored(currentGame.steamripUploadDate) &&
-    !isGameUpToDateByDate(
-      currentGame.installedLastModified,
-      currentGame.steamripUploadDate,
-      10,
-    ),
+    ((installedVer &&
+      steamripVer &&
+      isNewerVersion(installedVer, steamripVer)) ||
+      (!installedVer &&
+        currentGame.installedLastModified &&
+        currentGame.steamripUploadDate &&
+        !isGameUpToDateByDate(
+          currentGame.installedLastModified,
+          currentGame.steamripUploadDate,
+          10,
+        ))),
   );
 
   const displayInstalledVer = useMemo(() => {
@@ -1274,6 +1334,32 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
                   : "Link Sources"}
               </Button>
 
+              {!isLinkedFitgirl && (
+                <Button
+                  size="compact-xs"
+                  variant="light"
+                  color="pink"
+                  loading={isLinking}
+                  leftSection={<Flame size={13} />}
+                  onClick={() => handleQuickLinkSource("fitgirl")}
+                >
+                  Quick Link FitGirl
+                </Button>
+              )}
+
+              {!isLinkedSteamrip && (
+                <Button
+                  size="compact-xs"
+                  variant="light"
+                  color="cyan"
+                  loading={isLinking}
+                  leftSection={<DownloadCloud size={13} />}
+                  onClick={() => handleQuickLinkSource("steamrip")}
+                >
+                  Quick Link SteamRIP
+                </Button>
+              )}
+
               <Button
                 size="compact-xs"
                 variant="subtle"
@@ -1301,6 +1387,25 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
               )}
             </Group>
           </Group>
+          {linkMessage && (
+            <Alert
+              mt="xs"
+              p="xs"
+              radius="md"
+              color={
+                linkMessage.type === "success"
+                  ? "teal"
+                  : linkMessage.type === "error"
+                    ? "red"
+                    : "blue"
+              }
+              variant="light"
+              withCloseButton
+              onClose={() => setLinkMessage(null)}
+            >
+              <Text size="xs">{linkMessage.text}</Text>
+            </Alert>
+          )}
         </Paper>
 
         {/* 4. MAIN BODY TABS (Overview, Mirrors, Gallery) */}
@@ -1682,11 +1787,95 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
                     </Stack>
                   </Paper>
                 )}
+
+                <GameRatingsChatSection
+                  gameKey={`${currentGame.source || "manual"}:${currentGame.id}`}
+                  gameTitle={currentGame.title}
+                />
               </Stack>
 
               {/* Right Column: Playtime Breakdown & Structured Details Table (FusionX / Daze Style) */}
               <Stack gap="md">
                 {/* Playtime & Completion Breakdown Card */}
+                {activeDownload && activeDownload.status !== "completed" && (
+                  <Paper
+                    p="lg"
+                    radius="md"
+                    className="daze-glass-panel"
+                    style={{
+                      border:
+                        activeDownload.status === "error"
+                          ? "1px solid var(--mantine-color-red-7)"
+                          : activeDownload.status === "paused" || activeDownload.status === "queued"
+                            ? "1px solid var(--mantine-color-yellow-7)"
+                            : "1px solid var(--mantine-color-teal-7)",
+                    }}
+                  >
+                    <Stack gap="xs">
+                      <Group justify="space-between" align="center" gap="xs">
+                        <Text size="xs" fw={700} c="dimmed" tt="uppercase">
+                          Download Progress
+                        </Text>
+                        <Badge
+                          size="xs"
+                          variant="light"
+                          color={
+                            activeDownload.status === "error"
+                              ? "red"
+                              : activeDownload.status === "paused" || activeDownload.status === "queued"
+                                ? "yellow"
+                                : activeDownload.status === "checking"
+                                  ? "orange"
+                                  : "teal"
+                          }
+                        >
+                          {activeDownload.status}
+                        </Badge>
+                      </Group>
+
+                      <Progress
+                        value={activeDownload.progress}
+                        size="sm"
+                        radius="xl"
+                        color={
+                          activeDownload.status === "error"
+                            ? "red"
+                            : activeDownload.status === "paused" || activeDownload.status === "queued"
+                              ? "yellow"
+                              : activeDownload.status === "checking"
+                                ? "orange"
+                                : "teal"
+                        }
+                        animated={
+                          activeDownload.status === "downloading" ||
+                          activeDownload.status === "checking"
+                        }
+                      />
+
+                      <Group justify="space-between" align="center" gap="xs">
+                        <Text size="xs" fw={700} ff="monospace">
+                          {activeDownload.downloaded} / {activeDownload.size}
+                        </Text>
+                        <Text size="xs" fw={700} c="teal.4" ff="monospace">
+                          {activeDownload.progress.toFixed(1)}%
+                        </Text>
+                      </Group>
+
+                      {(activeDownload.status === "downloading" ||
+                        activeDownload.status === "checking") && (
+                        <Group justify="space-between" align="center" gap="xs">
+                          <Text size="11px" c="teal.4" ff="monospace">
+                            ↓ {activeDownload.speed}
+                          </Text>
+                          <Text size="11px" c="dimmed">
+                            {activeDownload.eta}
+                          </Text>
+                        </Group>
+                      )}
+                    </Stack>
+                  </Paper>
+                )}
+
                 <Paper
                   p="lg"
                   radius="md"
@@ -2759,6 +2948,34 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
                   : isAnyGameRunning
                     ? "Running..."
                     : "Play"}
+              </Button>
+            ) : !currentGame.isInstalled &&
+              activeDownload &&
+              activeDownload.status !== "completed" ? (
+              <Button
+                size="md"
+                radius="xl"
+                px="lg"
+                variant="light"
+                color={
+                  activeDownload.status === "error"
+                    ? "red"
+                    : activeDownload.status === "paused" || activeDownload.status === "queued"
+                      ? "yellow"
+                      : "teal"
+                }
+                leftSection={<DownloadCloud size={16} />}
+                onClick={() => setActiveTab("downloads")}
+              >
+                {activeDownload.status === "downloading"
+                  ? `Downloading ${activeDownload.progress.toFixed(0)}%`
+                  : activeDownload.status === "checking"
+                    ? `Checking ${activeDownload.progress.toFixed(0)}%`
+                    : activeDownload.status === "queued"
+                      ? "Queued"
+                      : activeDownload.status === "error"
+                        ? "Download Error"
+                        : `Paused ${activeDownload.progress.toFixed(0)}%`}
               </Button>
             ) : !currentGame.isInstalled && primaryMagnet ? (
               <Button

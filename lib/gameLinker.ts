@@ -167,6 +167,139 @@ export function extractGameVersion(
   return undefined;
 }
 
+function getRomanArabicVariant(query: string): string | null {
+  const romanToArabic = query
+    .replace(/\bVIII\b/gi, "8")
+    .replace(/\bVII\b/gi, "7")
+    .replace(/\bVI\b/gi, "6")
+    .replace(/\bIV\b/gi, "4")
+    .replace(/\bV\b/gi, "5")
+    .replace(/\bIX\b/gi, "9")
+    .replace(/\bIII\b/gi, "3")
+    .replace(/\bII\b/gi, "2")
+    .replace(/\bI\b/gi, "1");
+  if (romanToArabic !== query) {return romanToArabic;}
+
+  const arabicToRoman = query
+    .replace(/\b8\b/g, "VIII")
+    .replace(/\b7\b/g, "VII")
+    .replace(/\b6\b/g, "VI")
+    .replace(/\b4\b/g, "IV")
+    .replace(/\b5\b/g, "V")
+    .replace(/\b9\b/g, "IX")
+    .replace(/\b3\b/g, "III")
+    .replace(/\b2\b/g, "II")
+    .replace(/\b1\b/g, "I");
+  return arabicToRoman !== query ? arabicToRoman : null;
+}
+
+function normalizeMatchText(raw: string): string {
+  return (cleanGameTitle(raw) || raw)
+    .toLowerCase()
+    .replace(/['’`´]/g, "")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function scoreTitleMatch(targetTitle: string, candidateTitle: string): number {
+  const normTarget = normalizeMatchText(targetTitle);
+  const normCand = normalizeMatchText(candidateTitle);
+  if (!normTarget || !normCand) {return 0;}
+  if (normTarget === normCand) {return 1000;}
+
+  // Also compare with Roman/Arabic normalized to Arabic for scoring
+  const targetAlt = normalizeMatchText(getRomanArabicVariant(targetTitle) || targetTitle);
+  const candAlt = normalizeMatchText(getRomanArabicVariant(candidateTitle) || candidateTitle);
+  if (targetAlt === candAlt || targetAlt === normCand || normTarget === candAlt) {
+    return 950;
+  }
+
+  let score = 0;
+  if (normCand.startsWith(normTarget) || normTarget.startsWith(normCand)) {
+    score += 450;
+  } else if (normCand.includes(normTarget) || normTarget.includes(normCand)) {
+    score += 250;
+  }
+
+  const targetTokens = new Set(normTarget.split(" ").filter(Boolean));
+  const candTokens = new Set(normCand.split(" ").filter(Boolean));
+  let overlap = 0;
+  for (const t of targetTokens) {
+    if (candTokens.has(t)) {overlap++;}
+  }
+  if (overlap === 0) {return 0;}
+
+  const precision = overlap / candTokens.size;
+  const recall = overlap / targetTokens.size;
+  const f1 = (2 * precision * recall) / (precision + recall);
+  score += Math.round(f1 * 300);
+
+  // Penalize spin-offs / demakes / soundtracks when not present in target
+  const penaltyWords = ["demake", "soundtrack", "ost", "artbook", "mod", "demo", "prologue"];
+  for (const w of penaltyWords) {
+    if (candTokens.has(w) && !targetTokens.has(w)) {
+      score -= 220;
+    }
+  }
+
+  return Math.max(0, score);
+}
+
+async function searchRepackSourceWithFallback(
+  query: string,
+  dataSource: "fitgirl" | "steamrip",
+  perPage = 8,
+): Promise<RepackPost[]> {
+  let matches = await loadRepacksPaginated({
+    searchQuery: query,
+    dataSource,
+    perPage,
+  });
+
+  if (matches.items.length === 0) {
+    const altQ = getRomanArabicVariant(query);
+    if (altQ) {
+      matches = await loadRepacksPaginated({
+        searchQuery: altQ,
+        dataSource,
+        perPage,
+      });
+    }
+  }
+
+  return [...matches.items].sort(
+    (a, b) => scoreTitleMatch(query, b.title) - scoreTitleMatch(query, a.title),
+  );
+}
+
+function buildSourceCandidate(
+  item: RepackPost,
+  source: "fitgirl" | "steamrip",
+): SourceCandidate {
+  const magnets = extractMagnetLinks(item.mirrorGroups);
+  const directs = extractDirectDownloadLinks(item.mirrorGroups);
+  const version =
+    item.currentVersion || extractGameVersion(item.title, item.description);
+  return {
+    id: `${source === "fitgirl" ? "fg" : "sr"}-${item.id}`,
+    source,
+    title: item.title,
+    coverUrl: item.coverUrl,
+    repackSize: item.repackSize,
+    uploadDate: item.date,
+    url: item.url,
+    genres: item.genres,
+    rating: item.igdbRating ?? undefined,
+    releaseDate: item.releaseDate ?? undefined,
+    summary: item.description,
+    version,
+    magnetCount: magnets.length,
+    directLinkCount: directs.length,
+    rawItem: item,
+  };
+}
+
 /**
  * Search candidates across IGDB, FitGirl, or SteamRIP
  */
@@ -183,7 +316,10 @@ export async function searchSourceCandidates(
   if (source === "all" || source === "igdb") {
     try {
       const igdbMatches = await searchIgdbMetadata(cleanQ);
-      for (const m of igdbMatches) {
+      const sortedIgdb = [...igdbMatches].sort(
+        (a, b) => scoreTitleMatch(cleanQ, b.name) - scoreTitleMatch(cleanQ, a.name),
+      );
+      for (const m of sortedIgdb) {
         results.push({
           id: `igdb-${m.id}`,
           source: "igdb",
@@ -206,68 +342,9 @@ export async function searchSourceCandidates(
   // 2. FitGirl
   if (source === "all" || source === "fitgirl") {
     try {
-      let fgMatches = await loadRepacksPaginated({
-        searchQuery: cleanQ,
-        dataSource: "fitgirl",
-        perPage: 6,
-      });
-      // If 0 matches, try Roman numeral / Arabic numeral conversion fallback
-      if (fgMatches.items.length === 0) {
-        const romanToArabic = cleanQ
-          .replace(/\bVIII\b/gi, "8")
-          .replace(/\bVII\b/gi, "7")
-          .replace(/\bVI\b/gi, "6")
-          .replace(/\bIV\b/gi, "4")
-          .replace(/\bV\b/gi, "5")
-          .replace(/\bIX\b/gi, "9")
-          .replace(/\bIII\b/gi, "3")
-          .replace(/\bII\b/gi, "2")
-          .replace(/\bI\b/gi, "1");
-        const arabicToRoman = cleanQ
-          .replace(/\b8\b/g, "VIII")
-          .replace(/\b7\b/g, "VII")
-          .replace(/\b6\b/g, "VI")
-          .replace(/\b4\b/g, "IV")
-          .replace(/\b5\b/g, "V")
-          .replace(/\b9\b/g, "IX")
-          .replace(/\b3\b/g, "III")
-          .replace(/\b2\b/g, "II")
-          .replace(/\b1\b/g, "I");
-        const altQ =
-          romanToArabic !== cleanQ
-            ? romanToArabic
-            : arabicToRoman !== cleanQ
-              ? arabicToRoman
-              : null;
-        if (altQ) {
-          const altMatches = await loadRepacksPaginated({
-            searchQuery: altQ,
-            dataSource: "fitgirl",
-            perPage: 6,
-          });
-          if (altMatches.items.length > 0) {
-            fgMatches = altMatches;
-          }
-        }
-      }
-      for (const item of fgMatches.items) {
-        const magnets = extractMagnetLinks(item.mirrorGroups);
-        const directs = extractDirectDownloadLinks(item.mirrorGroups);
-        const version = extractGameVersion(item.title, item.description);
-        results.push({
-          id: `fg-${item.id}`,
-          source: "fitgirl",
-          title: item.title,
-          coverUrl: item.coverUrl,
-          repackSize: item.repackSize,
-          uploadDate: item.date,
-          url: item.url,
-          genres: item.genres,
-          version,
-          magnetCount: magnets.length,
-          directLinkCount: directs.length,
-          rawItem: item,
-        });
+      const fgItems = await searchRepackSourceWithFallback(cleanQ, "fitgirl", 8);
+      for (const item of fgItems) {
+        results.push(buildSourceCandidate(item, "fitgirl"));
       }
     } catch {
       // ignore
@@ -277,29 +354,9 @@ export async function searchSourceCandidates(
   // 3. SteamRIP
   if (source === "all" || source === "steamrip") {
     try {
-      const srMatches = await loadRepacksPaginated({
-        searchQuery: cleanQ,
-        dataSource: "steamrip",
-        perPage: 6,
-      });
-      for (const item of srMatches.items) {
-        const magnets = extractMagnetLinks(item.mirrorGroups);
-        const directs = extractDirectDownloadLinks(item.mirrorGroups);
-        const version = extractGameVersion(item.title, item.description);
-        results.push({
-          id: `sr-${item.id}`,
-          source: "steamrip",
-          title: item.title,
-          coverUrl: item.coverUrl,
-          repackSize: item.repackSize,
-          uploadDate: item.date,
-          url: item.url,
-          genres: item.genres,
-          version,
-          magnetCount: magnets.length,
-          directLinkCount: directs.length,
-          rawItem: item,
-        });
+      const srItems = await searchRepackSourceWithFallback(cleanQ, "steamrip", 8);
+      for (const item of srItems) {
+        results.push(buildSourceCandidate(item, "steamrip"));
       }
     } catch {
       // ignore
@@ -469,6 +526,249 @@ export function isHighestVersion(
   return true;
 }
 
+function isUpdateIgnoredForDate(ignoredDate?: string, targetDate?: string): boolean {
+  if (!ignoredDate || !targetDate) {return false;}
+  if (ignoredDate === targetDate) {return true;}
+  const ignoredMs = parseReleaseDate(ignoredDate);
+  const targetMs = parseReleaseDate(targetDate);
+  return ignoredMs !== null && targetMs !== null && ignoredMs >= targetMs;
+}
+
+/**
+ * Evaluate whether an installed library game has a newer update available
+ * from its linked FitGirl or SteamRIP release (checking semantic/build versions
+ * first, then falling back to upload date vs exe last-modified date).
+ */
+export function evaluateGameUpdateStatus(game: Game): Game {
+  const isInstalled = Boolean(game.isInstalled || game.exePath);
+  if (!isInstalled) {
+    return game.hasUpdate
+      ? { ...game, hasUpdate: false, updateInfo: undefined }
+      : game;
+  }
+
+  const candidates: {
+    source: "fitgirl" | "steamrip";
+    version?: string;
+    date?: string;
+    url?: string;
+  }[] = [];
+
+  if (game.fitgirlVersion || game.fitgirlUploadDate) {
+    candidates.push({
+      source: "fitgirl",
+      version: game.fitgirlVersion,
+      date: game.fitgirlUploadDate,
+      url: game.linkedFitgirlUrl || game.repackUrl,
+    });
+  }
+  if (game.steamripVersion || game.steamripUploadDate) {
+    candidates.push({
+      source: "steamrip",
+      version: game.steamripVersion,
+      date: game.steamripUploadDate,
+      url: game.linkedSteamripUrl || game.repackUrl,
+    });
+  }
+
+  if (candidates.length === 0) {
+    return game;
+  }
+
+  const activeCandidates = candidates.filter(
+    (c) => !isUpdateIgnoredForDate(game.ignoredUpdateDate, c.date),
+  );
+  if (activeCandidates.length === 0) {
+    return { ...game, hasUpdate: false, updateInfo: undefined };
+  }
+
+  const installedVer = game.installedVersion?.trim();
+  const installedModMs = parseReleaseDate(game.installedLastModified);
+
+  // 1. Version-based check when installedVersion is available
+  if (installedVer) {
+    const newerByVersion = activeCandidates
+      .filter((c) => c.version && isNewerVersion(installedVer, c.version))
+      .sort((a, b) => compareReleaseSources(b, a));
+
+    if (newerByVersion.length > 0) {
+      const best = newerByVersion[0];
+      return {
+        ...game,
+        hasUpdate: true,
+        updateInfo: {
+          hasUpdate: true,
+          version: best.version,
+          source: best.source,
+          postTitle: game.title,
+          date: best.date || game.updateInfo?.date,
+          url: best.url,
+        },
+      };
+    }
+
+    const installedTokens = parseVersionTokens(installedVer);
+    const hasComparableInstalled =
+      installedTokens.build !== undefined || installedTokens.semver.length > 0;
+    const hasComparableRemote = activeCandidates.some((c) => {
+      if (!c.version) {return false;}
+      const rt = parseVersionTokens(c.version);
+      return (
+        (installedTokens.build !== undefined && rt.build !== undefined) ||
+        (installedTokens.semver.length > 0 && rt.semver.length > 0)
+      );
+    });
+    if (hasComparableInstalled && hasComparableRemote) {
+      return { ...game, hasUpdate: false, updateInfo: undefined };
+    }
+  }
+
+  // 2. Date-based fallback (upload date > installedLastModified by > 10 days)
+  if (installedModMs !== null) {
+    const tenDaysMs = 10 * 24 * 60 * 60 * 1000;
+    const newerByDate = activeCandidates
+      .filter((c) => {
+        const postMs = parseReleaseDate(c.date);
+        return postMs !== null && postMs - installedModMs > tenDaysMs;
+      })
+      .sort((a, b) => compareReleaseSources(b, a));
+
+    if (newerByDate.length > 0) {
+      const best = newerByDate[0];
+      return {
+        ...game,
+        hasUpdate: true,
+        updateInfo: {
+          hasUpdate: true,
+          version: best.version,
+          source: best.source,
+          postTitle: game.title,
+          date: best.date,
+          url: best.url,
+        },
+      };
+    }
+
+    return { ...game, hasUpdate: false, updateInfo: undefined };
+  }
+
+  return game;
+}
+
+function mergeRepackIntoGame(
+  game: Game,
+  match: RepackPost,
+  source: "fitgirl" | "steamrip",
+  overrideVersion?: string,
+): Game {
+  const existingMirrors: RepackMirrorGroup[] = game.mirrorGroups || [];
+  const newMirrors = match.mirrorGroups || [];
+  const mergedMirrors = [...existingMirrors];
+  for (const group of newMirrors) {
+    const idx = mergedMirrors.findIndex((m) => m.category === group.category);
+    if (idx >= 0) {
+      mergedMirrors[idx] = group;
+    } else {
+      mergedMirrors.push(group);
+    }
+  }
+
+  const existingUpdates = game.gameUpdates || [];
+  const newUpdates = match.gameUpdates || [];
+  const mergedUpdates = [...existingUpdates];
+  for (const u of newUpdates) {
+    const idx = mergedUpdates.findIndex((x) => x.url === u.url);
+    if (idx >= 0) {
+      mergedUpdates[idx] = u;
+    } else {
+      mergedUpdates.push(u);
+    }
+  }
+
+  const detectedVersion =
+    match.currentVersion ||
+    overrideVersion ||
+    extractGameVersion(match.title, match.description);
+
+  const hasHypervisorTag = Boolean(
+    match.isHypervisor ||
+    game.isHypervisor ||
+    game.tags?.includes("Hypervisor"),
+  );
+  const mergedGenres = game.genres?.length ? game.genres : match.genres;
+  const finalGenres =
+    hasHypervisorTag && mergedGenres && !mergedGenres.includes("Hypervisor")
+      ? [...mergedGenres, "Hypervisor"]
+      : mergedGenres;
+  const finalTags = Array.from(
+    new Set([
+      ...(game.tags || []),
+      ...(hasHypervisorTag ? ["Hypervisor"] : []),
+      source === "fitgirl" ? "FitGirl" : "SteamRIP",
+    ]),
+  );
+
+  const updated: Game = {
+    ...game,
+    mirrorGroups: mergedMirrors.length > 0 ? mergedMirrors : undefined,
+    gameUpdates: mergedUpdates.length > 0 ? mergedUpdates : undefined,
+    fitgirlSize:
+      source === "fitgirl"
+        ? (match.repackSize || game.fitgirlSize)
+        : game.fitgirlSize,
+    steamripSize:
+      source === "steamrip"
+        ? (match.repackSize || game.steamripSize)
+        : game.steamripSize,
+    repackSize:
+      source === "fitgirl"
+        ? (match.repackSize || game.repackSize)
+        : (game.fitgirlSize || match.repackSize || game.repackSize),
+    repackUrl: match.url || game.repackUrl,
+    fitgirlVersion:
+      source === "fitgirl"
+        ? detectedVersion || game.fitgirlVersion
+        : game.fitgirlVersion,
+    steamripVersion:
+      source === "steamrip"
+        ? detectedVersion || game.steamripVersion
+        : game.steamripVersion,
+    fitgirlUploadDate:
+      source === "fitgirl"
+        ? match.date || game.fitgirlUploadDate
+        : game.fitgirlUploadDate,
+    steamripUploadDate:
+      source === "steamrip"
+        ? match.date || game.steamripUploadDate
+        : game.steamripUploadDate,
+    linkedFitgirlUrl: source === "fitgirl" ? match.url : game.linkedFitgirlUrl,
+    linkedSteamripUrl:
+      source === "steamrip" ? match.url : game.linkedSteamripUrl,
+    coverUrl: game.coverUrl || match.coverUrl,
+    screenshots: game.screenshots?.length
+      ? game.screenshots
+      : match.screenshots,
+    videos: game.videos?.length ? game.videos : match.videos,
+    genres: finalGenres,
+    tags: finalTags,
+    isHypervisor: hasHypervisorTag || game.isHypervisor,
+    steamId: game.steamId || (match.steamId ? Number(match.steamId) || undefined : undefined),
+    igdbId: game.igdbId || (match.igdbId ?? undefined),
+    rating: game.rating ?? match.igdbRating ?? undefined,
+    releaseDate: game.releaseDate || match.releaseDate || undefined,
+    releaseType: match.releaseType || game.releaseType || undefined,
+    gameFeatures: match.gameFeatures?.length
+      ? match.gameFeatures
+      : game.gameFeatures,
+    systemRequirements: match.systemRequirements || game.systemRequirements,
+    achievements: match.achievements?.length
+      ? match.achievements
+      : game.achievements,
+  };
+
+  return evaluateGameUpdateStatus(updated);
+}
+
 /**
  * Returns true if remoteVersion is strictly newer than installedVersion
  */
@@ -528,89 +828,12 @@ export function applyCandidateMatch(
   }
 
   const match: RepackPost = candidate.rawItem;
-  const existingMirrors: RepackMirrorGroup[] = game.mirrorGroups || [];
-  const newMirrors = match.mirrorGroups || [];
-
-  const mergedMirrors = [...existingMirrors];
-  for (const group of newMirrors) {
-    const found = mergedMirrors.find((m) => m.category === group.category);
-    if (!found) {
-      mergedMirrors.push(group);
-    }
-  }
-
-  const existingUpdates = game.gameUpdates || [];
-  const newUpdates = match.gameUpdates || [];
-  const mergedUpdates = [...existingUpdates];
-  for (const u of newUpdates) {
-    if (!mergedUpdates.some((x) => x.url === u.url)) {
-      mergedUpdates.push(u);
-    }
-  }
-
-  const detectedVersion =
-    candidate.version || extractGameVersion(match.title, match.description);
-
-  const mergedGenres = game.genres || match.genres;
-  const finalGenres =
-    hasHypervisorTag && mergedGenres && !mergedGenres.includes("Hypervisor")
-      ? [...mergedGenres, "Hypervisor"]
-      : mergedGenres;
-
-  const finalTags = Array.from(
-    new Set([
-      ...(game.tags || []),
-      ...(hasHypervisorTag ? ["Hypervisor"] : []),
-      candidate.source === "fitgirl" ? "FitGirl" : "SteamRIP",
-    ]),
+  const updated = mergeRepackIntoGame(
+    game,
+    match,
+    candidate.source,
+    candidate.version,
   );
-
-  const updated: Game = {
-    ...game,
-    mirrorGroups: mergedMirrors.length > 0 ? mergedMirrors : undefined,
-    gameUpdates: mergedUpdates.length > 0 ? mergedUpdates : undefined,
-    fitgirlSize:
-      candidate.source === "fitgirl"
-        ? (match.repackSize || candidate.repackSize || game.fitgirlSize)
-        : game.fitgirlSize,
-    steamripSize:
-      candidate.source === "steamrip"
-        ? (match.repackSize || candidate.repackSize || game.steamripSize)
-        : game.steamripSize,
-    repackSize:
-      candidate.source === "fitgirl"
-        ? (match.repackSize || candidate.repackSize || game.repackSize)
-        : (game.fitgirlSize || match.repackSize || candidate.repackSize || game.repackSize),
-    repackUrl: match.url || game.repackUrl,
-    fitgirlVersion:
-      candidate.source === "fitgirl"
-        ? detectedVersion || game.fitgirlVersion
-        : game.fitgirlVersion,
-    steamripVersion:
-      candidate.source === "steamrip"
-        ? detectedVersion || game.steamripVersion
-        : game.steamripVersion,
-    fitgirlUploadDate:
-      candidate.source === "fitgirl"
-        ? match.date || candidate.uploadDate || game.fitgirlUploadDate
-        : game.fitgirlUploadDate,
-    steamripUploadDate:
-      candidate.source === "steamrip"
-        ? match.date || candidate.uploadDate || game.steamripUploadDate
-        : game.steamripUploadDate,
-    linkedFitgirlUrl:
-      candidate.source === "fitgirl" ? match.url : game.linkedFitgirlUrl,
-    linkedSteamripUrl:
-      candidate.source === "steamrip" ? match.url : game.linkedSteamripUrl,
-    coverUrl: game.coverUrl || match.coverUrl,
-    screenshots: game.screenshots?.length
-      ? game.screenshots
-      : match.screenshots,
-    videos: game.videos?.length ? game.videos : match.videos,
-    genres: finalGenres,
-    tags: finalTags,
-  };
-
   updateGameInStorage(updated);
   return updated;
 }
@@ -675,11 +898,9 @@ export async function linkGameToIgdb(
   return { success: false, game };
 }
 
-/**
- * Link a game to FitGirl repacks (attaches torrent magnets, direct links, version & updates)
- */
-export async function linkGameToFitGirl(
+async function linkGameToRepackSource(
   game: Game,
+  source: "fitgirl" | "steamrip",
   customQuery?: string,
 ): Promise<{ success: boolean; game: Game }> {
   const query = (
@@ -687,85 +908,41 @@ export async function linkGameToFitGirl(
     cleanSearchTitle(game.title) ||
     game.title
   ).trim();
+  if (!query) {return { success: false, game };}
+
   try {
-    const res = await loadRepacksPaginated({
-      searchQuery: query,
-      dataSource: "fitgirl",
-      perPage: 5,
-    });
-    if (res && res.items.length > 0) {
-      const match = res.items[0];
-      const version = extractGameVersion(match.title, match.description);
-      const existingMirrors: RepackMirrorGroup[] = game.mirrorGroups || [];
-      const newMirrors = match.mirrorGroups || [];
+    const items = await searchRepackSourceWithFallback(query, source, 8);
+    if (items.length === 0) {return { success: false, game };}
 
-      const mergedMirrors = [...existingMirrors];
-      for (const group of newMirrors) {
-        const idx = mergedMirrors.findIndex(
-          (m) => m.category === group.category,
-        );
-        if (idx >= 0) {
-          mergedMirrors[idx] = group;
-        } else {
-          mergedMirrors.push(group);
-        }
-      }
+    const existingUrl =
+      source === "fitgirl" ? game.linkedFitgirlUrl : game.linkedSteamripUrl;
+    const urlMatch = existingUrl
+      ? items.find((it) => it.url === existingUrl)
+      : undefined;
 
-      const existingUpdates = game.gameUpdates || [];
-      const newUpdates = match.gameUpdates || [];
-      const mergedUpdates = [...existingUpdates];
-      for (const u of newUpdates) {
-        const idx = mergedUpdates.findIndex((x) => x.url === u.url);
-        if (idx >= 0) {
-          mergedUpdates[idx] = u;
-        } else {
-          mergedUpdates.push(u);
-        }
-      }
-
-      const hasHypervisorTag = Boolean(
-        match.isHypervisor ||
-        game.isHypervisor ||
-        game.tags?.includes("Hypervisor"),
-      );
-      const mergedGenres = game.genres || match.genres;
-      const finalGenres =
-        hasHypervisorTag && mergedGenres && !mergedGenres.includes("Hypervisor")
-          ? [...mergedGenres, "Hypervisor"]
-          : mergedGenres;
-      const finalTags = Array.from(
-        new Set([
-          ...(game.tags || []),
-          ...(hasHypervisorTag ? ["Hypervisor"] : []),
-          "FitGirl",
-        ]),
-      );
-
-      const updated: Game = {
-        ...game,
-        mirrorGroups: mergedMirrors.length > 0 ? mergedMirrors : undefined,
-        gameUpdates: mergedUpdates.length > 0 ? mergedUpdates : undefined,
-        fitgirlSize: match.repackSize || game.fitgirlSize,
-        repackSize: match.repackSize || game.repackSize,
-        repackUrl: match.url || game.repackUrl,
-        fitgirlVersion: version || game.fitgirlVersion,
-        fitgirlUploadDate: match.date || game.fitgirlUploadDate,
-        linkedFitgirlUrl: match.url,
-        coverUrl: game.coverUrl || match.coverUrl,
-        screenshots: game.screenshots?.length
-          ? game.screenshots
-          : match.screenshots,
-        videos: game.videos?.length ? game.videos : match.videos,
-        genres: finalGenres,
-        tags: finalTags,
-      };
-      updateGameInStorage(updated);
-      return { success: true, game: updated };
+    const best = urlMatch || items[0];
+    const score = urlMatch ? 1000 : scoreTitleMatch(query, best.title);
+    if (score < 40 && !customQuery) {
+      return { success: false, game };
     }
+
+    const updated = mergeRepackIntoGame(game, best, source);
+    updateGameInStorage(updated);
+    return { success: true, game: updated };
   } catch (err) {
-    console.error("Error linking game to FitGirl:", err);
+    console.error(`Error linking game to ${source}:`, err);
+    return { success: false, game };
   }
-  return { success: false, game };
+}
+
+/**
+ * Link a game to FitGirl repacks (attaches torrent magnets, direct links, version & updates)
+ */
+export async function linkGameToFitGirl(
+  game: Game,
+  customQuery?: string,
+): Promise<{ success: boolean; game: Game }> {
+  return linkGameToRepackSource(game, "fitgirl", customQuery);
 }
 
 /**
@@ -775,86 +952,7 @@ export async function linkGameToSteamRIP(
   game: Game,
   customQuery?: string,
 ): Promise<{ success: boolean; game: Game }> {
-  const query = (
-    customQuery ||
-    cleanSearchTitle(game.title) ||
-    game.title
-  ).trim();
-  try {
-    const res = await loadRepacksPaginated({
-      searchQuery: query,
-      dataSource: "steamrip",
-      perPage: 5,
-    });
-    if (res && res.items.length > 0) {
-      const match = res.items[0];
-      const version = extractGameVersion(match.title, match.description);
-      const existingMirrors: RepackMirrorGroup[] = game.mirrorGroups || [];
-      const newMirrors = match.mirrorGroups || [];
-
-      const mergedMirrors = [...existingMirrors];
-      for (const group of newMirrors) {
-        const idx = mergedMirrors.findIndex(
-          (m) => m.category === group.category,
-        );
-        if (idx >= 0) {
-          mergedMirrors[idx] = group;
-        } else {
-          mergedMirrors.push(group);
-        }
-      }
-
-      const existingUpdates = game.gameUpdates || [];
-      const newUpdates = match.gameUpdates || [];
-      const mergedUpdates = [...existingUpdates];
-      for (const u of newUpdates) {
-        const idx = mergedUpdates.findIndex((x) => x.url === u.url);
-        if (idx >= 0) {
-          mergedUpdates[idx] = u;
-        } else {
-          mergedUpdates.push(u);
-        }
-      }
-
-      const hasHypervisorTag = Boolean(
-        match.isHypervisor ||
-        game.isHypervisor ||
-        game.tags?.includes("Hypervisor"),
-      );
-      const mergedGenres = game.genres || match.genres;
-      const finalGenres =
-        hasHypervisorTag && mergedGenres && !mergedGenres.includes("Hypervisor")
-          ? [...mergedGenres, "Hypervisor"]
-          : mergedGenres;
-      const finalTags = Array.from(
-        new Set([
-          ...(game.tags || []),
-          ...(hasHypervisorTag ? ["Hypervisor"] : []),
-          "SteamRIP",
-        ]),
-      );
-
-      const updated: Game = {
-        ...game,
-        mirrorGroups: mergedMirrors.length > 0 ? mergedMirrors : undefined,
-        gameUpdates: mergedUpdates.length > 0 ? mergedUpdates : undefined,
-        steamripSize: match.repackSize || game.steamripSize,
-        repackSize: game.fitgirlSize || match.repackSize || game.repackSize,
-        repackUrl: match.url || game.repackUrl,
-        steamripVersion: version || game.steamripVersion,
-        steamripUploadDate: match.date || game.steamripUploadDate,
-        linkedSteamripUrl: match.url,
-        coverUrl: game.coverUrl || match.coverUrl,
-        genres: finalGenres,
-        tags: finalTags,
-      };
-      updateGameInStorage(updated);
-      return { success: true, game: updated };
-    }
-  } catch (err) {
-    console.error("Error linking game to SteamRIP:", err);
-  }
-  return { success: false, game };
+  return linkGameToRepackSource(game, "steamrip", customQuery);
 }
 
 /**
@@ -948,30 +1046,97 @@ export function extractDirectDownloadLinks(
 /**
  * Automatically sync library games with their latest repack posts from AlsaBase (e.g. on app startup)
  */
-export async function syncLibraryGamesWithLatestRepacks(force = false): Promise<void> {
+/**
+ * Check all installed library games against latest FitGirl and SteamRIP releases
+ * and update their version/update status.
+ */
+export async function checkInstalledGamesForUpdates(): Promise<{
+  checked: number;
+  updatesFound: number;
+}> {
+  const games = getStoredGames();
+  const installedGames = games.filter(
+    (g) => Boolean(g.isInstalled || g.exePath),
+  );
+  if (installedGames.length === 0) {
+    return { checked: 0, updatesFound: 0 };
+  }
+
+  let updatesFound = 0;
+  let anyChanged = false;
+
+  for (const g of installedGames) {
+    let latest = g;
+    const source = (g.source || "").toLowerCase();
+    const isFitgirl =
+      Boolean(g.linkedFitgirlUrl) ||
+      source.includes("fitgirl") ||
+      g.tags?.includes("FitGirl");
+    const isSteamrip =
+      Boolean(g.linkedSteamripUrl) ||
+      source.includes("steamrip") ||
+      g.tags?.includes("SteamRIP");
+
+    if (isFitgirl || (!isFitgirl && !isSteamrip)) {
+      const res = await linkGameToFitGirl(latest).catch(() => null);
+      if (res?.success) {
+        latest = res.game;
+        anyChanged = true;
+      }
+    }
+    if (isSteamrip || (!isFitgirl && !isSteamrip)) {
+      const res = await linkGameToSteamRIP(latest).catch(() => null);
+      if (res?.success) {
+        latest = res.game;
+        anyChanged = true;
+      }
+    }
+
+    const evaluated = evaluateGameUpdateStatus(latest);
+    if (evaluated.hasUpdate !== latest.hasUpdate) {
+      updateGameInStorage(evaluated);
+      anyChanged = true;
+    }
+    if (evaluated.hasUpdate) {
+      updatesFound++;
+    }
+  }
+
+  if (anyChanged && typeof window !== "undefined") {
+    window.dispatchEvent(new Event("fitrepacks-games-updated"));
+  }
+
+  return { checked: installedGames.length, updatesFound };
+}
+
+export async function syncLibraryGamesWithLatestRepacks(
+  force = false,
+): Promise<void> {
   try {
     if (typeof window === "undefined") {return;}
 
     const lastSyncKey = "fitrepacks_last_library_repacks_sync";
     const lastSync = localStorage.getItem(lastSyncKey);
     const now = Date.now();
-    // Throttle automatic background library sync to once every 24 hours
-    if (!force && lastSync && now - parseInt(lastSync, 10) < 24 * 60 * 60 * 1000) {
+    // Throttle automatic background library sync to once every 12 hours
+    if (!force && lastSync && now - parseInt(lastSync, 10) < 12 * 60 * 60 * 1000) {
       return;
     }
 
     const games = getStoredGames();
     if (!games || games.length === 0) {return;}
 
-    // Process only unlinked games or games without mirrors (max 10 at startup)
+    // Prioritize installed games (for update detection) and games missing links/metadata
     const candidateGames = games
       .filter(
         (g) =>
+          Boolean(g.isInstalled || g.exePath) ||
           !g.mirrorGroups ||
           g.mirrorGroups.length === 0 ||
-          (!g.linkedFitgirlUrl && !g.linkedSteamripUrl),
+          (!g.linkedFitgirlUrl && !g.linkedSteamripUrl) ||
+          (!g.steamId && !g.systemRequirements),
       )
-      .slice(0, 10);
+      .slice(0, force ? 50 : 20);
 
     localStorage.setItem(lastSyncKey, String(now));
 
@@ -979,6 +1144,7 @@ export async function syncLibraryGamesWithLatestRepacks(force = false): Promise<
 
     let updatedCount = 0;
     for (const g of candidateGames) {
+      let current = g;
       const source = (g.source || "").toLowerCase();
       const isFitgirlLinked =
         Boolean(g.linkedFitgirlUrl) ||
@@ -990,12 +1156,18 @@ export async function syncLibraryGamesWithLatestRepacks(force = false): Promise<
         g.tags?.includes("SteamRIP");
 
       if (isFitgirlLinked || (!g.linkedFitgirlUrl && !g.linkedSteamripUrl)) {
-        await linkGameToFitGirl(g).catch(() => {});
-        updatedCount++;
+        const res = await linkGameToFitGirl(current).catch(() => null);
+        if (res?.success) {
+          current = res.game;
+          updatedCount++;
+        }
       }
       if (isSteamripLinked) {
-        await linkGameToSteamRIP(g).catch(() => {});
-        updatedCount++;
+        const res = await linkGameToSteamRIP(current).catch(() => null);
+        if (res?.success) {
+          current = res.game;
+          updatedCount++;
+        }
       }
     }
 

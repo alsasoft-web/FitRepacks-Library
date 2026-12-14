@@ -4,7 +4,7 @@ import { useEffect, useState, useRef, useCallback } from "react";
 import { getMapOverlayShortcutSettings, MapOverlayShortcutSettings } from "./db";
 import { toggleMapOverlay, isTauriEnvironment } from "./mapOverlay";
 import { Game } from "./types";
-import { findMatchingMap } from "./gameMaps";
+import { findMatchingMap, loadMapsFromMapGenie, subscribeMapUpdates } from "./gameMaps";
 
 export interface UseOverlayShortcutsOptions {
   activeGame?: Game | null;
@@ -24,32 +24,58 @@ export function useOverlayShortcuts(options: UseOverlayShortcutsOptions = {}) {
 
   useEffect(() => {
     activeGameRef.current = activeGame;
-    if (activeGame && typeof window !== "undefined") {
+    if (!activeGame || typeof window === "undefined") {return;}
+
+    const toFallbackSlug = (title: string, id: string) =>
+      title
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "") || id;
+
+    const syncMatchedGame = () => {
       const match = findMatchingMap(activeGame.title, activeGame.id);
-      if (match) {
-        const gSlug = match.game_slug || (match.slug.includes("--") ? match.slug.split("--")[0] : match.slug);
-        const gTitle = match.game_title || activeGame.title;
-        try {
-          localStorage.setItem("fitrepacks_active_game_slug", gSlug);
-          localStorage.setItem("fitrepacks_active_game_title", gTitle);
+      const gSlug = match
+        ? match.game_slug || (match.slug.includes("--") ? match.slug.split("--")[0] : match.slug)
+        : toFallbackSlug(activeGame.title, activeGame.id);
+      const gTitle = match ? match.game_title || activeGame.title : activeGame.title;
+      const mSlug = match ? match.map_slug || "default" : "default";
+
+      try {
+        localStorage.setItem("fitrepacks_active_game_slug", gSlug);
+        localStorage.setItem("fitrepacks_active_game_title", gTitle);
+        if (match) {
           localStorage.setItem("fitrepacks_last_valid_map_game", gSlug);
-        } catch (_) {}
-        if ((window as any).__TAURI_INTERNALS__) {
-          import("@tauri-apps/api/core").then(({ invoke }) => {
-            invoke("set_active_overlay_game", {
-              gameSlug: gSlug,
-              mapSlug: match.map_slug || "default",
-              gameTitle: gTitle,
-            }).catch(() => {});
-          });
         }
-      } else {
-        try {
-          localStorage.removeItem("fitrepacks_active_game_slug");
-          localStorage.removeItem("fitrepacks_active_game_title");
-        } catch (_) {}
+      } catch (_) {}
+
+      if ((window as any).__TAURI_INTERNALS__) {
+        import("@tauri-apps/api/core").then(({ invoke }) => {
+          invoke("set_active_overlay_game", {
+            gameSlug: gSlug,
+            mapSlug: mSlug,
+            gameTitle: gTitle,
+          }).catch(() => {});
+        });
       }
+      return Boolean(match);
+    };
+
+    if (!syncMatchedGame()) {
+      loadMapsFromMapGenie().then(() => {
+        if (activeGameRef.current?.id === activeGame.id) {
+          syncMatchedGame();
+        }
+      }).catch(() => {});
     }
+
+    const unsub = subscribeMapUpdates(() => {
+      if (activeGameRef.current?.id === activeGame.id) {
+        syncMatchedGame();
+      }
+    });
+    return () => {
+      unsub();
+    };
   }, [activeGame]);
 
   // Sync settings when modified
@@ -107,12 +133,23 @@ export function useOverlayShortcuts(options: UseOverlayShortcutsOptions = {}) {
     let targetGameTitle: string | undefined;
 
     const currentActive = activeGameRef.current;
+    if (!currentActive) {
+      return;
+    }
     if (currentActive && settings.autoOpenForActiveGame) {
       const match = findMatchingMap(currentActive.title, currentActive.id);
       if (match) {
         targetGameSlug = match.game_slug || match.slug;
         targetMapSlug = match.map_slug || "default";
         targetGameTitle = match.game_title || match.title;
+      } else {
+        targetGameSlug =
+          currentActive.title
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "-")
+            .replace(/^-+|-+$/g, "") || currentActive.id;
+        targetMapSlug = "default";
+        targetGameTitle = currentActive.title;
       }
     }
 
@@ -154,7 +191,15 @@ export function useOverlayShortcuts(options: UseOverlayShortcutsOptions = {}) {
       const shortcut = settings.keyboardShortcut.trim();
       let matched = false;
 
-      if (shortcut === "F9" && e.key === "F9") {matched = true;}
+      if (
+        (shortcut === "Shift+Tab" || shortcut === "Shift + Tab") &&
+        e.shiftKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        e.key === "Tab"
+      ) {
+        matched = true;
+      } else if (shortcut === "F9" && e.key === "F9") {matched = true;}
       else if (shortcut === "F8" && e.key === "F8") {matched = true;}
       else if (shortcut === "F10" && e.key === "F10") {matched = true;}
       else if (shortcut === "F11" && e.key === "F11") {matched = true;}

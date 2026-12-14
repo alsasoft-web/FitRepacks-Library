@@ -11,3 +11,14 @@ export async function openInBrowser(url?: string): Promise<void> {
     }
   }
 }
+
+export async function openInSteamStore(steamId?: string): Promise<void> {
+  const id = steamId?.trim();
+  if (!id) {return;}
+  const webUrl = `https://store.steampowered.com/app/${id}`;
+  try {
+    await openUrl(`steam://store/${id}`);
+  } catch {
+    await openInBrowser(webUrl);
+  }
+}

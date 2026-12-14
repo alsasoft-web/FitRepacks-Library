@@ -1,4 +1,4 @@
-import { ScannedExecutable } from "./types";
+import type { ScannedExecutable } from "./types";
 
 // Common subfolder names where executable binaries hide inside game directories
 const BINARY_SUBFOLDERS = new Set([
@@ -29,10 +29,31 @@ const IGNORED_DIRECTORIES = new Set([
   "ds4windows",
   "_redist",
   "redist",
+  "_commonredist",
+  "commonredist",
+  "redistributables",
+  "prereq",
+  "prerequisites",
+  "directx",
+  "vcredist",
+  "dotnet",
   "__installer",
   "support",
   "docs",
   "documentation",
+  "thirdparty",
+  "crashreport",
+  "crashreporter",
+  "easyanticheat",
+  "battleye",
+  "anticheat",
+  "soundtrack",
+  "ost",
+  "artbook",
+  "manual",
+  "manuals",
+  "sdk",
+  "modtools",
   "$recycle.bin",
 ]);
 
@@ -45,12 +66,18 @@ const UTILITY_EXES = new Set([
   "vc_redist.x64.exe",
   "vc_redist.x86.exe",
   "crashreporter.exe",
+  "crashreportclient.exe",
   "easyanticheat.exe",
+  "easyanticheat_eos_setup.exe",
   "unitycrashhandler64.exe",
   "unitycrashhandler32.exe",
   "battleye.exe",
+  "install_battleye.exe",
+  "uninstall_battleye.exe",
   "uplay_autoupdate.exe",
   "cefprocess.exe",
+  "cef_subprocess.exe",
+  "qtwebengineprocess.exe",
   "vcredist_x64.exe",
   "vcredist_x86.exe",
   "uninstaller.exe",
@@ -59,10 +86,19 @@ const UTILITY_EXES = new Set([
   "quicksfv.exe",
   "language selector.exe",
   "7za.exe",
-  "crashreporter.exe",
   "redengineerrorreporter.exe",
   "idtechlauncher.exe",
   "rapidcrc.exe",
+  "ueprereqsetup_x64.exe",
+  "ue4prereqsetup_x64.exe",
+  "ue5prereqsetup_x64.exe",
+  "dotnetfx.exe",
+  "physx.exe",
+  "oalinst.exe",
+  "openal.exe",
+  "creationkit.exe",
+  "f4se_loader.exe",
+  "skse64_loader.exe",
 ]);
 
 /**
@@ -115,12 +151,24 @@ function resolveGameRootFolder(
         .every((part, idx) => part.toLowerCase() === targetParts[idx].toLowerCase())
     ) {
       if (fileParts.length > targetParts.length + 1) {
-        // Exe is inside a subfolder inside the selected directory (e.g. Target/DOOM Eternal/backup/game.exe)
-        // Use the folder directly under the target scan folder (DOOM Eternal)
-        const gameFolder = fileParts[targetParts.length];
+        const subFolder = fileParts[targetParts.length];
+        const nextFolder = fileParts[targetParts.length + 1]?.toLowerCase();
+        // If the first subfolder under targetScanFolder is a binary folder (e.g. bin/x64)
+        // or an Unreal project folder (<Project>/Binaries/...), targetScanFolder itself is the game root.
+        if (
+          BINARY_SUBFOLDERS.has(subFolder.toLowerCase()) ||
+          nextFolder === "binaries"
+        ) {
+          const gameFolder = targetParts[targetParts.length - 1];
+          return {
+            rootFolderName: gameFolder,
+            cleanTitle: formatTitle(gameFolder),
+          };
+        }
+        // Exe is inside a game subfolder inside the library directory (e.g. D:\Games\DOOM Eternal\...)
         return {
-          rootFolderName: gameFolder,
-          cleanTitle: formatTitle(gameFolder),
+          rootFolderName: subFolder,
+          cleanTitle: formatTitle(subFolder),
         };
       } else if (fileParts.length === targetParts.length + 1) {
         // Exe is directly inside target scan folder
@@ -188,11 +236,260 @@ export function isLikelyGameExecutable(filePath: string): boolean {
     fileName.includes("dxsetup") ||
     fileName.includes("vcredist") ||
     fileName.includes("installer") ||
-    fileName.includes("quicksfv")
+    fileName.includes("quicksfv") ||
+    fileName.includes("prereq") ||
+    fileName.includes("redist") ||
+    fileName.includes("dotnet") ||
+    fileName.includes("physx") ||
+    fileName.includes("oalinst") ||
+    fileName.includes("subprocess") ||
+    fileName.includes("webengine") ||
+    fileName.includes("easyanticheat") ||
+    fileName.includes("battleye") ||
+    fileName.includes("anticheat") ||
+    fileName.includes("dedicatedserver") ||
+    fileName.includes("dedicated_server")
   ) {
     return false;
   }
   return true;
+}
+
+export interface ScannedFileEntry {
+  path: string;
+  fileName: string;
+  size?: number;
+}
+
+const SECONDARY_EXE_PENALTIES: { pattern: RegExp; penalty: number }[] = [
+  { pattern: /\b(pre)?launcher\b|launcher|bootstrap|start_protected_game|starter/i, penalty: 45 },
+  {
+    pattern:
+      /config|settings|options|benchmark|diag(nostic)?|editor|devkit|server|dedicated|headless|console|updat(e|er)|patch(er)?|helper|overlay|service|daemon|keygen|activation|\btools?\b|\bmod\b/i,
+    penalty: 60,
+  },
+];
+
+function normalizeAlnum(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function getNormalizedParts(filePath: string): string[] {
+  return filePath.replace(/\\/g, "/").split("/").filter(Boolean);
+}
+
+/**
+ * Score a candidate executable within a single game folder so the main game binary wins
+ * over launchers, helpers, config tools, and secondary binaries.
+ */
+export function scoreGameExecutable(
+  entry: ScannedFileEntry,
+  gameRootName: string,
+  depthFromRoot: number,
+): number {
+  const fileName = entry.fileName || getNormalizedParts(entry.path).pop() || "";
+  const baseName = fileName.replace(/\.exe$/i, "");
+  const normExe = normalizeAlnum(baseName);
+  const normRoot = normalizeAlnum(gameRootName);
+  const lowerPath = entry.path.replace(/\\/g, "/").toLowerCase();
+
+  let score = 0;
+
+  if (normExe && normRoot) {
+    if (normExe === normRoot) {
+      score += 100;
+    } else if (
+      normRoot.length >= 4 &&
+      (normExe.includes(normRoot) || normRoot.includes(normExe))
+    ) {
+      score += 60;
+    } else {
+      const rootWords = gameRootName
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((w) => w.length >= 3);
+      let wordScore = 0;
+      for (const word of rootWords) {
+        if (normExe.includes(word)) {
+          wordScore += 20;
+        }
+      }
+      score += Math.min(40, wordScore);
+    }
+  }
+
+  if (/-win(64|32)-shipping\.exe$/i.test(fileName) || /-shipping\.exe$/i.test(fileName)) {
+    score += 25;
+  }
+
+  if (
+    lowerPath.includes("/bin/x64/") ||
+    lowerPath.includes("/binaries/win64/") ||
+    lowerPath.includes("/win64/") ||
+    lowerPath.includes("/x64/")
+  ) {
+    score += 10;
+  }
+
+  if (depthFromRoot === 1) {
+    score += 15;
+  }
+
+  if (typeof entry.size === "number" && entry.size > 0) {
+    if (entry.size >= 20 * 1024 * 1024) {
+      score += 30;
+    } else if (entry.size >= 5 * 1024 * 1024) {
+      score += 15;
+    } else if (entry.size >= 1024 * 1024) {
+      score += 5;
+    }
+  }
+
+  for (const { pattern, penalty } of SECONDARY_EXE_PENALTIES) {
+    if (pattern.test(baseName)) {
+      score -= penalty;
+    }
+  }
+
+  if (
+    lowerPath.includes("/thirdparty/") ||
+    lowerPath.includes("/tools/") ||
+    lowerPath.includes("/extras/")
+  ) {
+    score -= 80;
+  }
+
+  return score;
+}
+
+/**
+ * Group scanned executables by game folder and keep only the single best game executable per game.
+ */
+export function selectPrimaryGameExecutables(
+  entries: ScannedFileEntry[],
+  targetScanFolder?: string,
+): ScannedFileEntry[] {
+  const validEntries = entries.filter((e) => isLikelyGameExecutable(e.path));
+  if (validEntries.length <= 1) {
+    return validEntries;
+  }
+
+  const normTarget = targetScanFolder
+    ? targetScanFolder.trim().replace(/\\/g, "/").replace(/\/+$/, "")
+    : "";
+  const targetParts =
+    normTarget && !normTarget.toLowerCase().endsWith(".exe")
+      ? normTarget.split("/").filter(Boolean)
+      : [];
+
+  let isSingleGameFolder = false;
+  if (targetParts.length > 0) {
+    for (const entry of validEntries) {
+      const parts = getNormalizedParts(entry.path);
+      const matchesTarget =
+        parts.length > targetParts.length &&
+        parts
+          .slice(0, targetParts.length)
+          .every((p, idx) => p.toLowerCase() === targetParts[idx].toLowerCase());
+      if (!matchesTarget) {
+        continue;
+      }
+      if (parts.length === targetParts.length + 1) {
+        isSingleGameFolder = true;
+        break;
+      }
+      const firstSub = parts[targetParts.length].toLowerCase();
+      const secondSub = parts[targetParts.length + 1]?.toLowerCase();
+      if (BINARY_SUBFOLDERS.has(firstSub) || secondSub === "binaries") {
+        isSingleGameFolder = true;
+        break;
+      }
+    }
+  }
+
+  const groups = new Map<
+    string,
+    { rootName: string; rootDepth: number; items: { entry: ScannedFileEntry; depth: number }[] }
+  >();
+
+  for (const entry of validEntries) {
+    const parts = getNormalizedParts(entry.path);
+    let rootKey: string;
+    let rootName: string;
+    let rootDepth: number;
+
+    const matchesTarget =
+      targetParts.length > 0 &&
+      parts.length > targetParts.length &&
+      parts
+        .slice(0, targetParts.length)
+        .every((p, idx) => p.toLowerCase() === targetParts[idx].toLowerCase());
+
+    if (matchesTarget && isSingleGameFolder) {
+      rootKey = targetParts.join("/").toLowerCase();
+      rootName = targetParts[targetParts.length - 1];
+      rootDepth = targetParts.length;
+    } else if (matchesTarget) {
+      const gameFolder = parts[targetParts.length];
+      rootKey = [...targetParts, gameFolder].join("/").toLowerCase();
+      rootName = gameFolder;
+      rootDepth = targetParts.length + 1;
+    } else {
+      const dirParts = parts.slice(0, -1);
+      while (dirParts.length > 1) {
+        const last = dirParts[dirParts.length - 1].toLowerCase();
+        if (BINARY_SUBFOLDERS.has(last)) {
+          dirParts.pop();
+        } else {
+          break;
+        }
+      }
+      rootKey = dirParts.join("/").toLowerCase();
+      rootName = dirParts[dirParts.length - 1] || "Unknown Game";
+      rootDepth = dirParts.length;
+    }
+
+    const depthFromRoot = Math.max(1, parts.length - rootDepth);
+    const existing = groups.get(rootKey);
+    if (existing) {
+      existing.items.push({ entry, depth: depthFromRoot });
+    } else {
+      groups.set(rootKey, {
+        rootName,
+        rootDepth,
+        items: [{ entry, depth: depthFromRoot }],
+      });
+    }
+  }
+
+  const winners: ScannedFileEntry[] = [];
+  for (const group of groups.values()) {
+    let best = group.items[0];
+    let bestScore = scoreGameExecutable(best.entry, group.rootName, best.depth);
+
+    for (let i = 1; i < group.items.length; i++) {
+      const candidate = group.items[i];
+      const candidateScore = scoreGameExecutable(
+        candidate.entry,
+        group.rootName,
+        candidate.depth,
+      );
+      if (
+        candidateScore > bestScore ||
+        (candidateScore === bestScore &&
+          (candidate.entry.size ?? 0) > (best.entry.size ?? 0)) ||
+        (candidateScore === bestScore &&
+          (candidate.entry.size ?? 0) === (best.entry.size ?? 0) &&
+          candidate.depth < best.depth)
+      ) {
+        best = candidate;
+        bestScore = candidateScore;
+      }
+    }
+    winners.push(best.entry);
+  }
+
+  return winners;
 }
 
 /**
@@ -224,7 +521,7 @@ export function parseScannedPath(
  */
 export async function scanDirectory(
   folderPath: string,
-): Promise<{ path: string; fileName: string }[]> {
+): Promise<ScannedFileEntry[]> {
   if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
     if (folderPath.toLowerCase().endsWith(".exe")) {
       const fileName = folderPath.replace(/\\/g, "/").split("/").pop() || "";
@@ -239,10 +536,10 @@ export async function scanDirectory(
     return [{ path: folderPath, fileName }];
   }
 
-  const results: { path: string; fileName: string }[] = [];
+  const results: ScannedFileEntry[] = [];
 
   try {
-    const { readDir, exists } = await import("@tauri-apps/plugin-fs");
+    const { readDir, exists, stat } = await import("@tauri-apps/plugin-fs");
     if (!(await exists(clean))) {return [];}
 
     const queue: { dir: string; depth: number }[] = [{ dir: clean, depth: 0 }];
@@ -270,9 +567,17 @@ export async function scanDirectory(
                 !UTILITY_EXES.has(fileName.toLowerCase()) &&
                 isLikelyGameExecutable(entryPath)
               ) {
+                let size: number | undefined;
+                try {
+                  const info = await stat(entryPath);
+                  if (typeof info?.size === "number") {
+                    size = info.size;
+                  }
+                } catch {}
                 results.push({
                   path: entryPath.replace(/\//g, "\\"),
                   fileName,
+                  size,
                 });
               }
             }
@@ -284,7 +589,7 @@ export async function scanDirectory(
     console.error("Error scanning directory in frontend:", err);
   }
 
-  return results;
+  return selectPrimaryGameExecutables(results, folderPath);
 }
 
 /**

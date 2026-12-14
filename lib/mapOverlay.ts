@@ -76,18 +76,24 @@ export async function isMapOverlayOpen(): Promise<boolean> {
 export async function closeMapOverlay(): Promise<boolean> {
   if (isTauriEnvironment()) {
     try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("hide_map_overlay_cmd", { restoreFocus: false });
+      return true;
+    } catch (_) {}
+
+    try {
       const { WebviewWindow, getCurrentWebviewWindow } = await import("@tauri-apps/api/webviewWindow");
       try {
         const currentWin = getCurrentWebviewWindow();
         if (currentWin && currentWin.label === "map-overlay") {
-          await currentWin.close();
+          await currentWin.hide();
           return true;
         }
       } catch (_) {}
 
       const existingOverlay = await WebviewWindow.getByLabel("map-overlay");
       if (existingOverlay) {
-        await existingOverlay.close();
+        await existingOverlay.hide();
         return true;
       }
     } catch (_) {}

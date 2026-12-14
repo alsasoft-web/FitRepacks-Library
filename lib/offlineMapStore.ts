@@ -545,6 +545,16 @@ export async function clearOfflineMapTileCache(gameSlug?: string, mapSlug?: stri
   }
 }
 
+export async function clearOfflineMapAssetsCache(gameSlug?: string): Promise<void> {
+  if (isTauri() && gameSlug) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("delete_map_folder", { gameSlug, mapSlug: "assets" });
+      await invoke("delete_map_folder", { gameSlug, mapSlug: "media" });
+    } catch (_) {}
+  }
+}
+
 export interface DownloadProgress {
   current: number;
   total: number;

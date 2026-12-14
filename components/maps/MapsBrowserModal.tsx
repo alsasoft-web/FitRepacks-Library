@@ -45,11 +45,49 @@ interface MapsBrowserModalProps {
 }
 
 interface GameGroupItem {
+  groupKey: string;
   gameTitle: string;
   gameSlug: string;
   maps: GameMapInfo[];
   primaryMap: GameMapInfo;
   totalLocations: number;
+}
+
+const ROMAN_TO_NUM: Record<string, string> = {
+  i: "1", ii: "2", iii: "3", iv: "4", v: "5",
+  vi: "6", vii: "7", viii: "8", ix: "9", x: "10",
+};
+
+const ACRONYM_EXPANSIONS: Array<[RegExp, string]> = [
+  [/\bgta\b/g, "grand theft auto"],
+  [/\brdr\b/g, "red dead redemption"],
+  [/\btes\b/g, "the elder scrolls"],
+  [/\bac\b/g, "assassins creed"],
+  [/\bbg\b/g, "baldurs gate"],
+  [/\bfnv\b/g, "fallout new vegas"],
+  [/\bmgs\b/g, "metal gear solid"],
+];
+
+function normalizeMapText(val: string): string {
+  let s = String(val || "")
+    .toLowerCase()
+    .replace(/\.(?=[a-z0-9])/gi, "")
+    .replace(/[’'`™®©:–—-]/g, " ")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  for (const [re, rep] of ACRONYM_EXPANSIONS) {
+    s = s.replace(re, rep);
+  }
+  s = s
+    .split(" ")
+    .map((tok) => ROMAN_TO_NUM[tok] || tok)
+    .join(" ");
+  return s;
+}
+
+function getCanonicalGroupKey(gameSlug: string, gameTitle: string): string {
+  return normalizeMapText(gameTitle || gameSlug).replace(/^the\s+/, "").trim() || gameSlug;
 }
 
 // ---------------------------------------------------------------------------
@@ -61,6 +99,7 @@ interface GameMapGridCardProps {
   onOpenMap: (gameSlug: string, mapSlug: string, gameTitle: string) => void;
   downloadedMaps?: string[];
   updatedMaps?: Set<string>;
+  isDevMode?: boolean;
 }
 
 const GameMapGridCard = React.memo(function GameMapGridCard({
@@ -68,9 +107,36 @@ const GameMapGridCard = React.memo(function GameMapGridCard({
   onOpenMap,
   downloadedMaps,
   updatedMaps,
+  isDevMode = false,
 }: GameMapGridCardProps) {
-  const { gameTitle, gameSlug, maps, primaryMap, totalLocations } = group;
-  const primaryMSlug = primaryMap.map_slug || "default";
+  const { gameTitle, gameSlug, maps, primaryMap } = group;
+  const mgMaps = useMemo(() => maps.filter((m) => m.source !== "wand"), [maps]);
+  const wandMaps = useMemo(() => maps.filter((m) => m.source === "wand"), [maps]);
+  const hasV1 = mgMaps.length > 0;
+  const hasV2 = wandMaps.length > 0;
+  const hasBothSources = hasV1 && hasV2;
+
+  const [selectedSource, setSelectedSource] = useState<"mapgenie" | "wand">(
+    hasV1 ? "mapgenie" : "wand",
+  );
+
+  const activeMaps = hasBothSources
+    ? (selectedSource === "wand" ? wandMaps : mgMaps)
+    : maps;
+  const activePrimary = activeMaps[0] || primaryMap;
+  const primaryMSlug = activePrimary.slug || activePrimary.map_slug || "default";
+  const activeLocations = useMemo(
+    () => activeMaps.reduce((sum, m) => sum + (m.locations_count || 0), 0),
+    [activeMaps],
+  );
+  const mgLocs = useMemo(
+    () => mgMaps.reduce((sum, m) => sum + (m.locations_count || 0), 0),
+    [mgMaps],
+  );
+  const wandLocs = useMemo(
+    () => wandMaps.reduce((sum, m) => sum + (m.locations_count || 0), 0),
+    [wandMaps],
+  );
 
   const imageCandidates = useMemo(() => {
     const list: string[] = [];
@@ -96,7 +162,7 @@ const GameMapGridCard = React.memo(function GameMapGridCard({
     }
   }, [imgIdx, imageCandidates.length]);
 
-  const hasMultipleMaps = maps.length > 1;
+  const hasMultipleMaps = activeMaps.length > 1;
 
   const isAnyMapUpdated = useMemo(() => {
     if (!updatedMaps) {return false;}
@@ -176,7 +242,7 @@ const GameMapGridCard = React.memo(function GameMapGridCard({
         />
 
         {/* Badge - Locations */}
-        {totalLocations > 0 && (
+        {activeLocations > 0 && (
           <Badge
             size="xs"
             variant="filled"
@@ -192,7 +258,7 @@ const GameMapGridCard = React.memo(function GameMapGridCard({
               fontWeight: 700,
             }}
           >
-            {totalLocations.toLocaleString()} locations
+            {activeLocations.toLocaleString()} locations
           </Badge>
         )}
 
@@ -210,7 +276,7 @@ const GameMapGridCard = React.memo(function GameMapGridCard({
               fontWeight: 700,
             }}
           >
-            {maps.length} Maps
+            {activeMaps.length} Maps
           </Badge>
         )}
 
@@ -248,6 +314,77 @@ const GameMapGridCard = React.memo(function GameMapGridCard({
             OFFLINE READY
           </Badge>
         ) : null}
+
+        {/* MapGenie / Wand Source Switcher Badges */}
+        <Group
+          gap={4}
+          style={{
+            position: "absolute",
+            bottom: 8,
+            right: 8,
+          }}
+        >
+          {hasV1 && (
+            <Badge
+              size="xs"
+              variant="filled"
+              onClick={
+                hasBothSources
+                  ? (e) => {
+                      e.stopPropagation();
+                      setSelectedSource("mapgenie");
+                    }
+                  : undefined
+              }
+              style={{
+                cursor: hasBothSources ? "pointer" : "default",
+                backgroundColor:
+                  !hasBothSources || selectedSource === "mapgenie"
+                    ? "rgba(14, 116, 144, 0.95)"
+                    : "rgba(10, 12, 18, 0.8)",
+                border:
+                  !hasBothSources || selectedSource === "mapgenie"
+                    ? "1px solid rgba(56, 189, 248, 0.85)"
+                    : "1px solid rgba(56, 189, 248, 0.25)",
+                color: !hasBothSources || selectedSource === "mapgenie" ? "#ffffff" : "#94a3b8",
+                fontWeight: 700,
+                letterSpacing: "0.02em",
+              }}
+            >
+              MapGenie
+            </Badge>
+          )}
+          {hasV2 && (
+            <Badge
+              size="xs"
+              variant="filled"
+              onClick={
+                hasBothSources
+                  ? (e) => {
+                      e.stopPropagation();
+                      setSelectedSource("wand");
+                    }
+                  : undefined
+              }
+              style={{
+                cursor: hasBothSources ? "pointer" : "default",
+                backgroundColor:
+                  !hasBothSources || selectedSource === "wand"
+                    ? "rgba(109, 40, 217, 0.95)"
+                    : "rgba(10, 12, 18, 0.8)",
+                border:
+                  !hasBothSources || selectedSource === "wand"
+                    ? "1px solid rgba(167, 139, 250, 0.85)"
+                    : "1px solid rgba(167, 139, 250, 0.25)",
+                color: !hasBothSources || selectedSource === "wand" ? "#ffffff" : "#94a3b8",
+                fontWeight: 700,
+                letterSpacing: "0.02em",
+              }}
+            >
+              Wand
+            </Badge>
+          )}
+        </Group>
       </Box>
 
       {/* Card Content */}
@@ -266,9 +403,44 @@ const GameMapGridCard = React.memo(function GameMapGridCard({
 
         <Text size="xs" c="dimmed" mt={2} lineClamp={1}>
           {hasMultipleMaps
-            ? maps.map((m) => m.title.replace(new RegExp(`^${gameTitle}\\s*-\\s*`, "i"), "")).join(", ")
-            : primaryMap.title}
+            ? activeMaps.map((m) => m.title.replace(new RegExp(`^${gameTitle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*-\\s*`, "i"), "")).join(", ")
+            : activePrimary.title}
         </Text>
+
+        {hasBothSources && (
+          <Group gap={6} mt={6} wrap="nowrap" style={{ fontSize: 11 }}>
+            <Box
+              onClick={() => setSelectedSource("mapgenie")}
+              style={{
+                cursor: "pointer",
+                padding: "2px 6px",
+                borderRadius: 4,
+                backgroundColor: selectedSource === "mapgenie" ? "rgba(14, 116, 144, 0.22)" : "rgba(255,255,255,0.03)",
+                border: `1px solid ${selectedSource === "mapgenie" ? "rgba(56, 189, 248, 0.5)" : "#1e2433"}`,
+                color: selectedSource === "mapgenie" ? "#38bdf8" : "#94a3b8",
+                fontWeight: 600,
+                whiteSpace: "nowrap",
+              }}
+            >
+              MG: {mgMaps.length}m · {mgLocs.toLocaleString()}
+            </Box>
+            <Box
+              onClick={() => setSelectedSource("wand")}
+              style={{
+                cursor: "pointer",
+                padding: "2px 6px",
+                borderRadius: 4,
+                backgroundColor: selectedSource === "wand" ? "rgba(109, 40, 217, 0.22)" : "rgba(255,255,255,0.03)",
+                border: `1px solid ${selectedSource === "wand" ? "rgba(167, 139, 250, 0.5)" : "#1e2433"}`,
+                color: selectedSource === "wand" ? "#c4b5fd" : "#94a3b8",
+                fontWeight: 600,
+                whiteSpace: "nowrap",
+              }}
+            >
+              Wand: {wandMaps.length}m · {wandLocs.toLocaleString()}
+            </Box>
+          </Group>
+        )}
 
         {/* Action Buttons */}
         <Group gap={6} mt="auto" pt={12}>
@@ -288,17 +460,27 @@ const GameMapGridCard = React.memo(function GameMapGridCard({
               </Menu.Target>
               <Menu.Dropdown style={{ backgroundColor: "#141722", border: "1px solid #283042" }}>
                 <Menu.Label style={{ color: "#718096", fontSize: 10, fontWeight: 800 }}>SELECT MAP</Menu.Label>
-                {maps.map((m) => {
+                {activeMaps.map((m) => {
                   const mSlug = m.map_slug || "default";
-                  const cleanName = m.title.replace(new RegExp(`^${gameTitle}\\s*-\\s*`, "i"), "");
+                  const targetSlug = m.slug || mSlug;
+                  const cleanName = m.title.replace(new RegExp(`^${gameTitle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*-\\s*`, "i"), "");
                   const isDownloaded = downloadedMaps?.includes(`${gameSlug}_${mSlug}`);
                   const hasUpdate = updatedMaps?.has(`${gameSlug}_${mSlug}`);
+                  const isV2 = m.source === "wand";
                   return (
                     <Menu.Item
-                      key={mSlug}
-                      onClick={() => onOpenMap(gameSlug, mSlug, gameTitle)}
+                      key={targetSlug}
+                      onClick={() => onOpenMap(gameSlug, targetSlug, gameTitle)}
                       rightSection={
                         <Group gap={6}>
+                          <Badge
+                            size="xs"
+                            variant="light"
+                            color={isV2 ? "violet" : "cyan"}
+                            style={{ fontSize: 9 }}
+                          >
+                            {isV2 ? "Wand" : "MapGenie"}
+                          </Badge>
                           {hasUpdate ? (
                             <Badge size="xs" color="yellow" variant="filled" style={{ fontSize: 9 }}>
                               UPDATE
@@ -388,6 +570,24 @@ export function MapsBrowserModal({ opened, onClose, onSelectMap }: MapsBrowserMo
 
   const [downloadedMaps, setDownloadedMaps] = useState<string[]>([]);
   const [updatedMaps, setUpdatedMaps] = useState<Set<string>>(new Set());
+  const [isDevMode, setIsDevMode] = useState<boolean>(
+    process.env.NODE_ENV === "development",
+  );
+
+  useEffect(() => {
+    if (process.env.NODE_ENV === "development") {
+      setIsDevMode(true);
+      return;
+    }
+    if (typeof window !== "undefined" && (window as any).__TAURI_INTERNALS__) {
+      import("@tauri-apps/api/core")
+        .then(({ invoke }) => invoke<boolean>("is_dev_mode"))
+        .then((res) => {
+          if (res) {setIsDevMode(true);}
+        })
+        .catch(() => {});
+    }
+  }, []);
 
   useEffect(() => {
     if (!opened) {return;}
@@ -419,28 +619,39 @@ export function MapsBrowserModal({ opened, onClose, onSelectMap }: MapsBrowserMo
     };
   }, [opened]);
 
-  // Group maps by game
+  // Group maps by canonical game key (unifies MapGenie & Wand e.g. GTA 6 / GTA VI, GTA 5 / GTA V)
   const gameGroups = useMemo(() => {
     const mapDict = new Map<string, GameMapInfo[]>();
 
     maps.forEach((m) => {
-      const gSlug = m.game_slug || (m.slug ? m.slug.split("--")[0] : "unknown");
-      const list = mapDict.get(gSlug) || [];
+      const gSlug = m.game_slug || (m.slug ? m.slug.replace(/^wand--/, "").split("--")[0] : "unknown");
+      const gTitle = m.game_title || m.title || gSlug;
+      const key = getCanonicalGroupKey(gSlug, gTitle);
+      const list = mapDict.get(key) || [];
       list.push(m);
-      mapDict.set(gSlug, list);
+      mapDict.set(key, list);
     });
 
     const groups: GameGroupItem[] = [];
 
-    mapDict.forEach((gMaps, gSlug) => {
-      const primary = gMaps[0];
+    mapDict.forEach((gMaps, key) => {
+      // Prefer MapGenie entry as primary when both exist
+      const sorted = [...gMaps].sort((a, b) => {
+        const sa = a.source === "wand" ? 1 : 0;
+        const sb = b.source === "wand" ? 1 : 0;
+        if (sa !== sb) {return sa - sb;}
+        return (a.title || "").localeCompare(b.title || "");
+      });
+      const primary = sorted[0];
+      const gSlug = primary.game_slug || (primary.slug ? primary.slug.replace(/^wand--/, "").split("--")[0] : "unknown");
       const gTitle = primary.game_title || primary.title || gSlug;
-      const totalLocs = gMaps.reduce((sum, m) => sum + (m.locations_count || 0), 0);
+      const totalLocs = sorted.reduce((sum, m) => sum + (m.locations_count || 0), 0);
 
       groups.push({
+        groupKey: key,
         gameTitle: gTitle,
         gameSlug: gSlug,
-        maps: gMaps,
+        maps: sorted,
         primaryMap: primary,
         totalLocations: totalLocs,
       });
@@ -450,15 +661,24 @@ export function MapsBrowserModal({ opened, onClose, onSelectMap }: MapsBrowserMo
     return groups;
   }, [maps]);
 
-  // Filter groups by search query
+  // Filter groups by search query (supports Roman/Arabic numerals & acronyms like gta, rdr, tes)
   const filteredGroups = useMemo(() => {
     if (!search.trim()) {return gameGroups;}
-    const q = search.toLowerCase().trim();
+    const qRaw = search.toLowerCase().trim();
+    const qNorm = normalizeMapText(qRaw);
     return gameGroups.filter((g) => {
+      const titleNorm = normalizeMapText(g.gameTitle);
+      const slugNorm = normalizeMapText(g.gameSlug);
       return (
-        g.gameTitle.toLowerCase().includes(q) ||
-        g.gameSlug.toLowerCase().includes(q) ||
-        g.maps.some((m) => m.title.toLowerCase().includes(q) || (m.map_slug && m.map_slug.toLowerCase().includes(q)))
+        g.gameTitle.toLowerCase().includes(qRaw) ||
+        g.gameSlug.toLowerCase().includes(qRaw) ||
+        (qNorm && (titleNorm.includes(qNorm) || slugNorm.includes(qNorm))) ||
+        g.maps.some(
+          (m) =>
+            m.title.toLowerCase().includes(qRaw) ||
+            (m.map_slug && m.map_slug.toLowerCase().includes(qRaw)) ||
+            (qNorm && normalizeMapText(m.title).includes(qNorm)),
+        )
       );
     });
   }, [gameGroups, search]);
@@ -522,7 +742,7 @@ export function MapsBrowserModal({ opened, onClose, onSelectMap }: MapsBrowserMo
                 Game Maps Catalog
               </Title>
               <Text size="xs" c="dimmed">
-                Interactive game maps powered by MapGenie ({gameGroups.length} Games, {maps.length} Maps)
+                Interactive game maps powered by AlsaBase — MapGenie &amp; Wand ({gameGroups.length} Games, {maps.length} Maps)
               </Text>
             </div>
           </Group>
@@ -533,7 +753,7 @@ export function MapsBrowserModal({ opened, onClose, onSelectMap }: MapsBrowserMo
                 variant="default"
                 size="lg"
                 radius="md"
-                onClick={refresh}
+                onClick={() => refresh(true)}
                 loading={isLoading}
                 style={{ backgroundColor: "#161a26", borderColor: "#283042", color: "#a0aec0" }}
               >
@@ -606,11 +826,12 @@ export function MapsBrowserModal({ opened, onClose, onSelectMap }: MapsBrowserMo
             <SimpleGrid cols={{ base: 1, sm: 2, md: 3, lg: 4 }} spacing="md">
               {filteredGroups.map((group) => (
                 <GameMapGridCard
-                  key={group.gameSlug}
+                  key={group.groupKey}
                   group={group}
                   onOpenMap={handleOpenMap}
                   downloadedMaps={downloadedMaps}
                   updatedMaps={updatedMaps}
+                  isDevMode={isDevMode}
                 />
               ))}
             </SimpleGrid>

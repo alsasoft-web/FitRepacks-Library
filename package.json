@@ -1,6 +1,6 @@
 {
   "name": "fitrepacks-library",
-  "version": "1.1.20",
+  "version": "1.2.2",
   "private": true,
   "scripts": {
     "generate-env": "gen-env-types .env -o env.d.ts -e .",
@@ -17,6 +17,8 @@
     "sync:steamrip:full": "node scripts/scrape_steamrip.js --sync --full",
     "sync:fitgirl": "node scripts/scrape_fitgirl.js --sync",
     "sync:fitgirl:full": "node scripts/scrape_fitgirl.js --sync --full",
+    "scrape:maps": "node scripts/scrape_maps.mjs",
+    "sync:maps": "node scripts/scrape_maps.mjs --sync",
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
     "test:js": "node --test tests/*.test.mjs",
     "test:notification": "node scripts/test_notification.js"
@@ -53,6 +55,7 @@
     "oxc-config-mantine": "^1.0.1",
     "oxfmt": "^0.61.0",
     "oxlint": "^1.76.0",
+    "playwright": "^1.65.2",
     "postcss": "^8.5.24",
     "postcss-preset-mantine": "1.18.0",
     "postcss-simple-vars": "^7.0.1",

@@ -25,12 +25,15 @@ export interface MapCategory {
   color?: string | null;
   icon_color?: string | null;
   locations?: MapLocation[];
+  wandFont?: string;
+  wandGlyph?: string;
 }
 
 export interface MapGroup {
   id: number | string;
   game_id?: number | string;
   title: string;
+  color?: string | null;
   categories?: MapCategory[];
 }
 
@@ -42,6 +45,7 @@ export interface MapTileSet {
   min_zoom?: number;
   max_zoom?: number;
   tiles_max_zoom?: number;
+  tms?: boolean;
   bounds?: Record<string, { x: { min: number; max: number }; y: { min: number; max: number } }>;
 }
 
@@ -52,6 +56,7 @@ export interface MapConfig {
   slug?: string;
   tile_sets?: MapTileSet[];
   tilePattern?: string;
+  tms?: boolean;
   initial_zoom?: number;
   min_zoom?: number;
   max_zoom?: number;
@@ -65,6 +70,7 @@ export interface MapConfig {
   iconsCssUrl?: string;
   icomoonUrl?: string;
   mgIconsUrl?: string;
+  wandFonts?: Record<string, string>;
 }
 
 export interface MapData {
@@ -95,6 +101,7 @@ export interface MapItem {
   id?: number | string;
   title: string;
   slug: string;
+  source?: "mapgenie" | "wand";
   url?: string;
   web_url?: string;
   locations_count?: number;
@@ -116,6 +123,7 @@ export interface MapViewerProps {
   isSidebarOpen?: boolean;
   onSelectMap?: (slug: string) => void;
   onOpenOverlay?: () => void;
+  onOpenAllMaps?: () => void;
   onToggleSidebar?: () => void;
   onCloseSidebar?: () => void;
   onClose?: () => void;

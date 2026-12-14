@@ -4,7 +4,6 @@ import { Game, PlaySession } from "./types";
 import { RepackPost } from "./repackTypes";
 import { extractGameVersion, cleanGameTitle } from "./gameLinker";
 import { ab } from "./alsabase";
-import { getRecompCatalogPosts } from "./recompCatalog";
 import {
   detectGameExeLastModified,
   isGameUpToDateByDate,
@@ -73,7 +72,12 @@ async function getDatabase(): Promise<Database> {
           has_update INTEGER DEFAULT 0,
           update_info TEXT,
           install_directory TEXT,
-          ignored_update_date TEXT
+          ignored_update_date TEXT,
+          steam_id INTEGER,
+          release_type TEXT,
+          game_features TEXT,
+          system_requirements TEXT,
+          achievements TEXT
         );
       `);
 
@@ -110,6 +114,11 @@ async function getDatabase(): Promise<Database> {
           ["is_wishlisted", "is_wishlisted INTEGER NOT NULL DEFAULT 0"],
           ["release_date", "release_date TEXT"],
           ["ignored_update_date", "ignored_update_date TEXT"],
+          ["steam_id", "steam_id INTEGER"],
+          ["release_type", "release_type TEXT"],
+          ["game_features", "game_features TEXT"],
+          ["system_requirements", "system_requirements TEXT"],
+          ["achievements", "achievements TEXT"],
         ];
         for (const [colName, colDef] of migrationColumns) {
           if (!colSet.has(colName.toLowerCase())) {
@@ -163,9 +172,61 @@ async function getDatabase(): Promise<Database> {
           game_updates TEXT,
           post_date TEXT,
           scraped_at TEXT,
-          source TEXT DEFAULT 'steamrip'
+          source TEXT DEFAULT 'steamrip',
+          steam_id TEXT,
+          igdb_id INTEGER,
+          igdb_rating INTEGER,
+          release_date TEXT,
+          current_version TEXT,
+          tags TEXT,
+          game_features TEXT,
+          system_requirements TEXT,
+          achievements TEXT
         );
       `);
+
+      const steamripExtraCols = [
+        "steam_id TEXT",
+        "igdb_id INTEGER",
+        "igdb_rating INTEGER",
+        "release_date TEXT",
+        "current_version TEXT",
+        "tags TEXT",
+        "game_features TEXT",
+        "system_requirements TEXT",
+        "achievements TEXT",
+      ];
+      for (const colDef of steamripExtraCols) {
+        try {
+          await db.execute(`ALTER TABLE steamrip_repacks ADD COLUMN ${colDef};`);
+        } catch (_) {}
+      }
+
+      // Remove duplicate legacy *-free-download* rows when the cleaned slug row exists
+      try {
+        await db.execute(`
+          DELETE FROM steamrip_repacks
+          WHERE id LIKE '%-free-download%'
+            AND EXISTS (
+              SELECT 1 FROM steamrip_repacks AS clean
+              WHERE clean.url = steamrip_repacks.url
+                AND clean.id != steamrip_repacks.id
+            );
+        `);
+      } catch (_) {}
+
+      // One-time fresh reset of old SteamRIP posts on first run of this version
+      try {
+        const resetRows = await db.select<{ value: string }[]>(
+          "SELECT value FROM app_settings WHERE key = 'steamrip_fresh_reset_v2' LIMIT 1",
+        );
+        if (!resetRows || resetRows.length === 0) {
+          await db.execute("DELETE FROM steamrip_repacks;");
+          await db.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('steamrip_fresh_reset_v2', '1');",
+          );
+        }
+      } catch (_) {}
 
       await db.execute(`
         CREATE INDEX IF NOT EXISTS idx_steamrip_post_date ON steamrip_repacks(post_date DESC);
@@ -239,7 +300,7 @@ export interface MapOverlayShortcutSettings {
 
 export const DEFAULT_MAP_OVERLAY_SHORTCUT_SETTINGS: MapOverlayShortcutSettings = {
   enabled: true,
-  keyboardShortcut: "F9",
+  keyboardShortcut: "Shift+Tab",
   controllerShortcut: "Select+Start",
   autoOpenForActiveGame: true,
   notifyOnToggle: false,
@@ -365,6 +426,20 @@ async function loadGamesFromSQLite(): Promise<Game[]> {
               : r.update_info || undefined,
           installDirectory: r.install_directory || undefined,
           ignoredUpdateDate: r.ignored_update_date || undefined,
+          steamId: r.steam_id ? Number(r.steam_id) : undefined,
+          releaseType: r.release_type || undefined,
+          gameFeatures:
+            typeof r.game_features === "string"
+              ? JSON.parse(r.game_features || "[]")
+              : r.game_features || undefined,
+          systemRequirements:
+            typeof r.system_requirements === "string" && r.system_requirements
+              ? JSON.parse(r.system_requirements)
+              : r.system_requirements || undefined,
+          achievements:
+            typeof r.achievements === "string"
+              ? JSON.parse(r.achievements || "[]")
+              : r.achievements || undefined,
         };
       });
       const sanitized = parsed.map(sanitizeGameRecord);
@@ -391,12 +466,12 @@ async function upsertGameToSQLite(g: Game, db: Database): Promise<void> {
       steamrip_upload_date, linked_fitgirl_url, linked_steamrip_url, repack_size,
       fitgirl_size, steamrip_size,
       repack_url, source, mirror_groups, game_updates, has_update, update_info, install_directory,
-      ignored_update_date
+      ignored_update_date, steam_id, release_type, game_features, system_requirements, achievements
     ) VALUES (
       $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
       $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32,
       $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47,
-      $48, $49
+      $48, $49, $50, $51, $52, $53, $54
     ) ON CONFLICT(id) DO UPDATE SET
       title = excluded.title,
       exe_path = excluded.exe_path,
@@ -445,7 +520,12 @@ async function upsertGameToSQLite(g: Game, db: Database): Promise<void> {
       has_update = excluded.has_update,
       update_info = excluded.update_info,
       install_directory = excluded.install_directory,
-      ignored_update_date = excluded.ignored_update_date
+      ignored_update_date = excluded.ignored_update_date,
+      steam_id = excluded.steam_id,
+      release_type = excluded.release_type,
+      game_features = excluded.game_features,
+      system_requirements = excluded.system_requirements,
+      achievements = excluded.achievements
   `;
 
   await db.execute(query, [
@@ -498,6 +578,11 @@ async function upsertGameToSQLite(g: Game, db: Database): Promise<void> {
     g.updateInfo ? JSON.stringify(g.updateInfo) : null,
     g.installDirectory || null,
     g.ignoredUpdateDate || null,
+    g.steamId || null,
+    g.releaseType || null,
+    g.gameFeatures ? JSON.stringify(g.gameFeatures) : null,
+    g.systemRequirements ? JSON.stringify(g.systemRequirements) : null,
+    g.achievements ? JSON.stringify(g.achievements) : null,
   ]);
 }
 
@@ -587,6 +672,11 @@ export async function syncTauriLibraryData(): Promise<Game[]> {
   const games = await loadGamesFromSQLite();
   if (fileDialogActive || lastLocalGamesMutationAt > syncStartedAt) {
     return getStoredGames();
+  }
+
+  // Notify UI immediately once games are read from SQLite, before slow settings/exe scans
+  if (typeof window !== "undefined" && games.length > 0) {
+    window.dispatchEvent(new Event("fitrepacks-games-updated"));
   }
 
   if (isTauri()) {
@@ -755,13 +845,39 @@ export async function syncTauriLibraryData(): Promise<Game[]> {
         } catch (_) {}
       }
 
+      // One-time migration from legacy default "F9" to new default "Shift+Tab"
+      if (typeof window !== "undefined") {
+        try {
+          const migrated = localStorage.getItem("fitrepacks_overlay_kb_default_v2");
+          if (!migrated) {
+            localStorage.setItem("fitrepacks_overlay_kb_default_v2", "1");
+            if (cachedMapOverlayShortcutSettings.keyboardShortcut === "F9") {
+              cachedMapOverlayShortcutSettings.keyboardShortcut = "Shift+Tab";
+              localStorage.setItem(
+                "fitrepacks_map_overlay_shortcuts",
+                JSON.stringify(cachedMapOverlayShortcutSettings),
+              );
+              await saveAppSetting(
+                "map_overlay_shortcuts",
+                JSON.stringify(cachedMapOverlayShortcutSettings),
+              );
+              window.dispatchEvent(
+                new CustomEvent("fitrepacks-overlay-shortcut-updated", {
+                  detail: cachedMapOverlayShortcutSettings,
+                }),
+              );
+            }
+          }
+        } catch (_) {}
+      }
+
       if (isTauri()) {
         try {
           const { invoke } = await import("@tauri-apps/api/core");
           await invoke("update_overlay_shortcut_config", {
             config: {
               enabled: cachedMapOverlayShortcutSettings.enabled,
-              keyboard_shortcut: cachedMapOverlayShortcutSettings.keyboardShortcut || "F9",
+              keyboard_shortcut: cachedMapOverlayShortcutSettings.keyboardShortcut || "Shift+Tab",
               controller_shortcut: cachedMapOverlayShortcutSettings.controllerShortcut || "Select+Start",
             },
           });
@@ -803,7 +919,11 @@ export async function syncTauriLibraryData(): Promise<Game[]> {
             g.hasUpdate = false;
             g.updateInfo = undefined;
             anyModified = true;
-          } else if (g.installedLastModified && targetPostDate) {
+          } else if (
+            !g.installedVersion &&
+            g.installedLastModified &&
+            targetPostDate
+          ) {
             const isUpToDate = isGameUpToDateByDate(
               g.installedLastModified,
               targetPostDate,
@@ -814,7 +934,7 @@ export async function syncTauriLibraryData(): Promise<Game[]> {
               g.updateInfo = undefined;
               anyModified = true;
             }
-          } else if (g.hasUpdate && !targetPostDate) {
+          } else if (g.hasUpdate && !targetPostDate && !g.installedVersion) {
             g.hasUpdate = false;
             g.updateInfo = undefined;
             anyModified = true;
@@ -1051,6 +1171,16 @@ export function getMapOverlayShortcutSettings(): MapOverlayShortcutSettings {
           ...JSON.parse(localSaved),
         };
       }
+      if (!localStorage.getItem("fitrepacks_overlay_kb_default_v2")) {
+        localStorage.setItem("fitrepacks_overlay_kb_default_v2", "1");
+        if (cachedMapOverlayShortcutSettings.keyboardShortcut === "F9") {
+          cachedMapOverlayShortcutSettings.keyboardShortcut = "Shift+Tab";
+          localStorage.setItem(
+            "fitrepacks_map_overlay_shortcuts",
+            JSON.stringify(cachedMapOverlayShortcutSettings),
+          );
+        }
+      }
     } catch (_) {}
   }
   return { ...cachedMapOverlayShortcutSettings };
@@ -1084,7 +1214,7 @@ export async function saveMapOverlayShortcutSettings(
       await invoke("update_overlay_shortcut_config", {
         config: {
           enabled: cachedMapOverlayShortcutSettings.enabled,
-          keyboard_shortcut: cachedMapOverlayShortcutSettings.keyboardShortcut || "F9",
+          keyboard_shortcut: cachedMapOverlayShortcutSettings.keyboardShortcut || "Shift+Tab",
           controller_shortcut: cachedMapOverlayShortcutSettings.controllerShortcut || "Select+Start",
         },
       });
@@ -2004,12 +2134,7 @@ export {
 
 /** Convert a RepackPost into a minimal Game entry for the library. */
 function repackToGame(post: RepackPost): Game {
-  const source =
-    post.source === "steamrip"
-      ? "steamrip"
-      : post.source === "recomp"
-        ? "recomp"
-        : "fitgirl";
+  const source = post.source === "steamrip" ? "steamrip" : "fitgirl";
   const version = extractGameVersion(post.title, post.description);
   return {
     id: `repack-${post.id}`,
@@ -2412,7 +2537,7 @@ function sanitizeMediaArray(raw: any): string[] {
   return [];
 }
 
-/** Map an AlsaBase 'repacks' record to the frontend RepackPost model */
+/** Map an AlsaBase 'fitgirl_posts' (or legacy 'repacks') record to the frontend RepackPost model */
 function mapRecordToRepackPost(rec: any): RepackPost {
   const rawTitle = String(rec.title || "");
   const cleanTitle = rawTitle
@@ -2423,46 +2548,64 @@ function mapRecordToRepackPost(rec: any): RepackPost {
     .replace(/-repack-updated\/?$/i, "/")
     .replace(/-updated\/?$/i, "/");
 
+  const parseJsonVal = (val: any, fallback: any) => {
+    if (val === null || val === undefined) return fallback;
+    if (typeof val === "string") {
+      try {
+        return JSON.parse(val);
+      } catch {
+        return fallback;
+      }
+    }
+    return val;
+  };
+
+  const imagesObj = parseJsonVal(rec.images, null);
+  const trailersArr = parseJsonVal(rec.trailers, []);
+  const videosFromTrailers = Array.isArray(trailersArr)
+    ? trailersArr
+        .map((t: any) => (typeof t === "string" ? t : t?.url || t?.video_id))
+        .filter(Boolean)
+    : [];
+
+  const screenshots =
+    imagesObj && Array.isArray(imagesObj.screenshots)
+      ? sanitizeMediaArray(imagesObj.screenshots)
+      : sanitizeMediaArray(rec.screenshots);
+
+  const coverUrl = String(
+    imagesObj?.cover_url || imagesObj?.fitgirl_cover_url || rec.cover_url || "",
+  );
+
   return {
-    id: rec.repack_id || rec.id,
+    id: rec.slug || rec.repack_id || rec.id,
     title: cleanTitle || rawTitle,
     url: cleanUrl || rawUrl,
-    coverUrl: String(rec.cover_url || ""),
+    coverUrl,
     repackSize: String(rec.repack_size || "N/A"),
     originalSize: String(rec.original_size || "N/A"),
     genres: sanitizeStringArray(rec.genres),
     companies: String(rec.companies || ""),
     languages: String(rec.languages || ""),
     description: String(rec.description || rec.title || ""),
-    screenshots: sanitizeMediaArray(rec.screenshots),
-    videos: sanitizeMediaArray(rec.videos),
-    mirrorGroups: Array.isArray(rec.mirror_groups)
-      ? rec.mirror_groups
-      : typeof rec.mirror_groups === "string"
-        ? (() => {
-            try {
-              return JSON.parse(rec.mirror_groups);
-            } catch (_) {
-              return [];
-            }
-          })()
-        : [],
-    gameUpdates: Array.isArray(rec.game_updates)
-      ? rec.game_updates
-      : typeof rec.game_updates === "string"
-        ? (() => {
-            try {
-              return JSON.parse(rec.game_updates);
-            } catch (_) {
-              return [];
-            }
-          })()
-        : [],
+    screenshots,
+    videos:
+      videosFromTrailers.length > 0
+        ? videosFromTrailers
+        : sanitizeMediaArray(rec.videos),
+    mirrorGroups: parseJsonVal(rec.links ?? rec.mirror_groups, []),
+    gameUpdates: parseJsonVal(rec.updates ?? rec.game_updates, []),
     date: String(
       rec.post_date || (rec.created ? rec.created.split(" ")[0] : ""),
     ),
     isRead: false,
-    scrapedAt: String(rec.updated || rec.created || ""),
+    scrapedAt: String(
+      rec.scraped_at || rec.updated_at || rec.updated || rec.created || "",
+    ),
+    topWeeklyRank:
+      typeof rec.popular_rank_week === "number"
+        ? rec.popular_rank_week
+        : undefined,
     topMonthlyRank:
       typeof rec.popular_rank_month === "number"
         ? rec.popular_rank_month
@@ -2480,6 +2623,18 @@ function mapRecordToRepackPost(rec: any): RepackPost {
       false,
     ),
     source: String(rec.source || "fitgirl"),
+    currentVersion: rec.current_version
+      ? String(rec.current_version)
+      : undefined,
+    releaseType: rec.release_type ? String(rec.release_type) : undefined,
+    tags: sanitizeStringArray(rec.tags),
+    gameFeatures: sanitizeStringArray(rec.game_features),
+    igdbId: typeof rec.igdb_id === "number" ? rec.igdb_id : null,
+    igdbRating: typeof rec.igdb_rating === "number" ? rec.igdb_rating : null,
+    releaseDate: rec.release_date ? String(rec.release_date) : null,
+    systemRequirements: parseJsonVal(rec.system_requirements, null),
+    achievements: parseJsonVal(rec.achievements, []),
+    steamId: rec.steam_id ? String(rec.steam_id) : undefined,
   };
 }
 
@@ -2491,8 +2646,9 @@ export interface RepackPaginationOptions {
   popularFilter?: "all" | "popular_month" | "popular_year";
   selectedCategories?: string[];
   readFilter?: "all" | "unread" | "read";
-  dataSource?: "fitgirl" | "steamrip" | "recomp";
+  dataSource?: "fitgirl" | "steamrip";
   forceJson?: boolean;
+  hideFitGirlDuplicates?: boolean;
 }
 
 export interface PaginatedRepacksResult {
@@ -2517,10 +2673,57 @@ const matchingCandidatesCache = new Map<
 >();
 const CANDIDATES_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
+let fitGirlTitleSetCache: { set: Set<string>; timestamp: number } | null = null;
+let fitGirlTitleSetPromise: Promise<Set<string>> | null = null;
+
+export function normalizeRepackComparisonKey(title: string): string {
+  return cleanGameTitle(title || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "");
+}
+
+async function getFitGirlNormalizedTitleSet(): Promise<Set<string>> {
+  if (
+    fitGirlTitleSetCache &&
+    Date.now() - fitGirlTitleSetCache.timestamp < CANDIDATES_CACHE_TTL_MS
+  ) {
+    return fitGirlTitleSetCache.set;
+  }
+  if (fitGirlTitleSetPromise) {
+    return fitGirlTitleSetPromise;
+  }
+
+  fitGirlTitleSetPromise = (async () => {
+    try {
+      const records = await fetchAllCollectionRecords("fitgirl_posts", {
+        fields: "id,title",
+      });
+      const set = new Set<string>();
+      for (const rec of records || []) {
+        if (!rec?.title || isIgnoredRepackTitle(rec.title)) {continue;}
+        const key = normalizeRepackComparisonKey(rec.title);
+        if (key.length >= 2) {
+          set.add(key);
+        }
+      }
+      fitGirlTitleSetCache = { set, timestamp: Date.now() };
+      return set;
+    } catch (err) {
+      console.warn("Failed to build FitGirl title set for deduplication:", err);
+      return fitGirlTitleSetCache?.set || new Set<string>();
+    } finally {
+      fitGirlTitleSetPromise = null;
+    }
+  })();
+
+  return fitGirlTitleSetPromise;
+}
+
 export function invalidateRepacksCache(): void {
   paginationCache.clear();
   matchingCandidatesCache.clear();
   datasetStatsCache.clear();
+  fitGirlTitleSetCache = null;
 }
 
 /**
@@ -2646,6 +2849,37 @@ export function computeSearchRelevance(
 }
 
 /**
+ * Get a map of existing SteamRIP slug/id -> title from SQLite for incremental diffing
+ */
+export async function getSteamRipExistingMap(): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  if (!isTauri()) return map;
+  try {
+    const db = await getDatabase();
+    const rows = await db.select<{ id: string; title: string }[]>(
+      "SELECT id, title FROM steamrip_repacks",
+    );
+    for (const r of rows || []) {
+      if (r.id) {
+        const rawId = String(r.id).toLowerCase();
+        const cleanTitle = String(r.title || "").replace(/\s+/g, " ").trim();
+        map.set(rawId, cleanTitle);
+        const cleanSlug = rawId
+          .replace(/-free-download(?:-[a-z0-9]+)?$/i, "")
+          .replace(/-free-download/gi, "")
+          .replace(/^-+|-+$/g, "");
+        if (cleanSlug && !map.has(cleanSlug)) {
+          map.set(cleanSlug, cleanTitle);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("getSteamRipExistingMap failed:", err);
+  }
+  return map;
+}
+
+/**
  * Save scraped SteamRIP posts directly into local SQLite database
  */
 export async function saveSteamRipPosts(
@@ -2682,9 +2916,20 @@ export async function saveSteamRipPosts(
       const gameUpdates = JSON.stringify(p.gameUpdates || []);
       const postDate = p.date || new Date().toISOString();
       const scrapedAt = p.scrapedAt || new Date().toISOString();
+      const steamId = p.steamId || null;
+      const igdbId = p.igdbId ?? null;
+      const igdbRating = p.igdbRating ?? null;
+      const releaseDate = p.releaseDate || null;
+      const currentVersion = p.currentVersion || null;
+      const tags = JSON.stringify(p.tags || []);
+      const gameFeatures = JSON.stringify(p.gameFeatures || []);
+      const systemRequirements = p.systemRequirements
+        ? JSON.stringify(p.systemRequirements)
+        : null;
+      const achievements = JSON.stringify(p.achievements || []);
 
       valuePlaceholders.push(
-        `($${pIdx}, $${pIdx + 1}, $${pIdx + 2}, $${pIdx + 3}, $${pIdx + 4}, $${pIdx + 5}, $${pIdx + 6}, $${pIdx + 7}, $${pIdx + 8}, $${pIdx + 9}, $${pIdx + 10}, $${pIdx + 11}, $${pIdx + 12}, $${pIdx + 13}, $${pIdx + 14}, $${pIdx + 15}, $${pIdx + 16}, 'steamrip')`
+        `($${pIdx}, $${pIdx + 1}, $${pIdx + 2}, $${pIdx + 3}, $${pIdx + 4}, $${pIdx + 5}, $${pIdx + 6}, $${pIdx + 7}, $${pIdx + 8}, $${pIdx + 9}, $${pIdx + 10}, $${pIdx + 11}, $${pIdx + 12}, $${pIdx + 13}, $${pIdx + 14}, $${pIdx + 15}, $${pIdx + 16}, 'steamrip', $${pIdx + 17}, $${pIdx + 18}, $${pIdx + 19}, $${pIdx + 20}, $${pIdx + 21}, $${pIdx + 22}, $${pIdx + 23}, $${pIdx + 24}, $${pIdx + 25})`
       );
       params.push(
         id,
@@ -2704,17 +2949,41 @@ export async function saveSteamRipPosts(
         gameUpdates,
         postDate,
         scrapedAt,
+        steamId,
+        igdbId,
+        igdbRating,
+        releaseDate,
+        currentVersion,
+        tags,
+        gameFeatures,
+        systemRequirements,
+        achievements,
       );
-      pIdx += 17;
+      pIdx += 26;
       inserted++;
     }
 
     if (valuePlaceholders.length > 0) {
+      // Remove any legacy duplicate rows sharing the same URL but a different id (e.g. *-free-download)
+      for (const p of chunk) {
+        const id = p.id || p.url;
+        if (id && p.url) {
+          try {
+            await db.execute(
+              "DELETE FROM steamrip_repacks WHERE url = $1 AND id != $2",
+              [p.url, id],
+            );
+          } catch (_) {}
+        }
+      }
+
       await db.execute(
         `INSERT INTO steamrip_repacks (
           id, repack_id, title, url, cover_url, repack_size, original_size,
           genres, companies, languages, description, screenshots, videos,
-          mirror_groups, game_updates, post_date, scraped_at, source
+          mirror_groups, game_updates, post_date, scraped_at, source,
+          steam_id, igdb_id, igdb_rating, release_date, current_version,
+          tags, game_features, system_requirements, achievements
         ) VALUES ${valuePlaceholders.join(", ")}
         ON CONFLICT(id) DO UPDATE SET
           repack_id = excluded.repack_id,
@@ -2732,7 +3001,16 @@ export async function saveSteamRipPosts(
           mirror_groups = excluded.mirror_groups,
           game_updates = excluded.game_updates,
           post_date = excluded.post_date,
-          scraped_at = excluded.scraped_at;`,
+          scraped_at = excluded.scraped_at,
+          steam_id = excluded.steam_id,
+          igdb_id = excluded.igdb_id,
+          igdb_rating = excluded.igdb_rating,
+          release_date = excluded.release_date,
+          current_version = excluded.current_version,
+          tags = excluded.tags,
+          game_features = excluded.game_features,
+          system_requirements = excluded.system_requirements,
+          achievements = excluded.achievements;`,
         params,
       );
     }
@@ -2832,15 +3110,37 @@ async function loadSteamRipFromSQLite(
   }
 
   const whereSql = whereClauses.join(" AND ");
-  const countSql = `SELECT COUNT(*) as total FROM steamrip_repacks WHERE ${whereSql}`;
-  const countRows = await db.select<{ total: number }[]>(countSql, params);
-  const totalItems = countRows?.[0]?.total ?? 0;
-  const totalPages = Math.max(1, Math.ceil(totalItems / perPage));
+  let totalItems = 0;
+  let totalPages = 1;
+  let rows: any[] = [];
 
-  const offset = (page - 1) * perPage;
-  const dataSql = `SELECT * FROM steamrip_repacks WHERE ${whereSql} ${orderClause} LIMIT $${paramIdx++} OFFSET $${paramIdx++}`;
-  const dataParams = [...params, perPage, offset];
-  const rows = await db.select<any[]>(dataSql, dataParams);
+  if (options.hideFitGirlDuplicates) {
+    const [allRows, fitGirlTitleSet] = await Promise.all([
+      db.select<any[]>(
+        `SELECT * FROM steamrip_repacks WHERE ${whereSql} ${orderClause}`,
+        params,
+      ),
+      getFitGirlNormalizedTitleSet(),
+    ]);
+    const filteredRows = (allRows || []).filter((r) => {
+      const key = normalizeRepackComparisonKey(r.title || "");
+      return !key || !fitGirlTitleSet.has(key);
+    });
+    totalItems = filteredRows.length;
+    totalPages = Math.max(1, Math.ceil(totalItems / perPage));
+    const offset = (page - 1) * perPage;
+    rows = filteredRows.slice(offset, offset + perPage);
+  } else {
+    const countSql = `SELECT COUNT(*) as total FROM steamrip_repacks WHERE ${whereSql}`;
+    const countRows = await db.select<{ total: number }[]>(countSql, params);
+    totalItems = countRows?.[0]?.total ?? 0;
+    totalPages = Math.max(1, Math.ceil(totalItems / perPage));
+
+    const offset = (page - 1) * perPage;
+    const dataSql = `SELECT * FROM steamrip_repacks WHERE ${whereSql} ${orderClause} LIMIT $${paramIdx++} OFFSET $${paramIdx++}`;
+    const dataParams = [...params, perPage, offset];
+    rows = await db.select<any[]>(dataSql, dataParams);
+  }
 
   const items: RepackPost[] = (rows || []).map((r) => ({
     id: r.id,
@@ -2892,99 +3192,29 @@ async function loadSteamRipFromSQLite(
     scrapedAt: r.scraped_at,
     isRead: isPostReadInStorage(r.id, r.post_date, "steamrip"),
     source: "steamrip",
+    steamId: r.steam_id || undefined,
+    igdbId: typeof r.igdb_id === "number" ? r.igdb_id : null,
+    igdbRating: typeof r.igdb_rating === "number" ? r.igdb_rating : null,
+    releaseDate: r.release_date || null,
+    currentVersion: r.current_version || undefined,
+    tags: typeof r.tags === "string" ? JSON.parse(r.tags || "[]") : r.tags || [],
+    gameFeatures:
+      typeof r.game_features === "string"
+        ? JSON.parse(r.game_features || "[]")
+        : r.game_features || [],
+    systemRequirements:
+      typeof r.system_requirements === "string" && r.system_requirements
+        ? JSON.parse(r.system_requirements)
+        : r.system_requirements || null,
+    achievements:
+      typeof r.achievements === "string"
+        ? JSON.parse(r.achievements || "[]")
+        : r.achievements || [],
   }));
 
   const result = { items, totalItems, totalPages, page, perPage };
   paginationCache.set(cacheKey, { result, timestamp: Date.now() });
   return result;
-}
-
-/**
- * Load paginated Recomp catalog entries from recomplauncher.com/pc-catalog.json
- */
-async function loadRecompPaginated(
-  options: RepackPaginationOptions,
-  cleanSearch: string,
-  cacheKey: string,
-): Promise<PaginatedRepacksResult> {
-  const {
-    page = 1,
-    perPage = 10,
-    sortBy = "newest",
-    selectedCategories = ["All"],
-    readFilter = "all",
-    forceJson = false,
-  } = options;
-
-  try {
-    const allPosts = await getRecompCatalogPosts(forceJson);
-    const searchLower = cleanSearch.toLowerCase();
-    const activeCats = selectedCategories.filter((c) => c !== "All");
-
-    let filtered = allPosts.map((p) => ({
-      ...p,
-      isRead: isPostReadInStorage(p.id, p.date, "recomp"),
-    }));
-
-    if (searchLower) {
-      filtered = filtered.filter(
-        (p) =>
-          p.title.toLowerCase().includes(searchLower) ||
-          p.companies.toLowerCase().includes(searchLower) ||
-          p.description.toLowerCase().includes(searchLower) ||
-          p.genres.some((g) => g.toLowerCase().includes(searchLower)),
-      );
-    }
-
-    if (activeCats.length > 0) {
-      filtered = filtered.filter((p) =>
-        activeCats.some((cat) => {
-          const catLower = cat.toLowerCase();
-          return p.genres.some((g) => g.toLowerCase().includes(catLower));
-        }),
-      );
-    }
-
-    if (readFilter === "unread") {
-      filtered = filtered.filter((p) => !p.isRead);
-    } else if (readFilter === "read") {
-      filtered = filtered.filter((p) => p.isRead);
-    }
-
-    if (sortBy === "title") {
-      filtered.sort((a, b) => a.title.localeCompare(b.title));
-    } else if (sortBy === "oldest") {
-      filtered.sort((a, b) => (a.date || "").localeCompare(b.date || ""));
-    } else {
-      filtered.sort((a, b) => (b.date || "").localeCompare(a.date || ""));
-    }
-
-    const totalItems = filtered.length;
-    const totalPages = Math.max(1, Math.ceil(totalItems / perPage));
-    const safePage = Math.min(Math.max(1, page), totalPages);
-    const start = (safePage - 1) * perPage;
-    const items = filtered.slice(start, start + perPage);
-
-    const result: PaginatedRepacksResult = {
-      items,
-      totalItems,
-      totalPages,
-      page: safePage,
-      perPage,
-    };
-    paginationCache.set(cacheKey, { result, timestamp: Date.now() });
-    return result;
-  } catch (err: any) {
-    console.error("Failed to load Recomp catalog:", err);
-    return {
-      items: [],
-      totalItems: 0,
-      totalPages: 1,
-      page,
-      perPage,
-      error: err?.message || "Failed to fetch Recomp catalog",
-    };
-  }
 }
 
 /**
@@ -3002,6 +3232,7 @@ export async function loadRepacksPaginated(
     selectedCategories = ["All"],
     readFilter = "all",
     dataSource = "fitgirl",
+    hideFitGirlDuplicates = false,
   } = options;
 
   if (typeof window === "undefined") {
@@ -3019,6 +3250,7 @@ export async function loadRepacksPaginated(
     selectedCategories,
     readFilter,
     dataSource,
+    hideFitGirlDuplicates,
   });
 
   const cached = paginationCache.get(cacheKey);
@@ -3040,13 +3272,8 @@ export async function loadRepacksPaginated(
     return await loadSteamRipFromSQLite(options, cleanSearch, cacheKey);
   }
 
-  // Route Recomp to recomplauncher.com/pc-catalog.json
-  if (dataSource === "recomp") {
-    return await loadRecompPaginated(options, cleanSearch, cacheKey);
-  }
-
   // AlsaBase on-demand pagination for FitGirl
-  const collectionName = "repacks";
+  const collectionName = "fitgirl_posts";
   try {
     const filterParts: string[] = [];
     const filterParams: Record<string, any> = {};
@@ -3060,7 +3287,7 @@ export async function loadRepacksPaginated(
 
       if (tokens.length === 1) {
         filterParams["search_0"] = tokens[0];
-        filterParts.push(`title ~ {:search_0} || companies ~ {:search_0}`);
+        filterParts.push(`title ~ {:search_0} || slug ~ {:search_0}`);
       } else if (tokens.length > 1) {
         const titleClauses = tokens.map((token, idx) => {
           const key = `search_${idx}`;
@@ -3159,8 +3386,7 @@ export async function loadRepacksPaginated(
           allMatching = await fetchAllCollectionRecords(collectionName, {
             filter: abFilter,
             sort: sortExpr,
-            fields:
-              "id,repack_id,title,companies,genres,post_date,created,isHypervisor,is_hypervisor,ishypervisor",
+            fields: "id,slug,title,genres,post_date,created_at",
           });
           matchingCandidatesCache.set(candCacheKey, {
             data: allMatching,
@@ -3227,7 +3453,7 @@ export async function loadRepacksPaginated(
 
         const filteredCandidates = candidates.filter((p) => {
           if (readFilter === "unread" || readFilter === "read") {
-            const id = p.repack_id || p.id;
+            const id = p.slug || p.repack_id || p.id;
             const date = String(p.post_date || (p.created ? p.created.split(" ")[0] : ""));
             const isRead = isPostReadInStorage(id, date, dataSource);
             return readFilter === "unread" ? !isRead : isRead;
@@ -3300,7 +3526,8 @@ export async function loadRepacksPaginated(
           .map((target) =>
             mapped.find(
               (p) =>
-                p.id === (target.repack_id || target.id) || p.id === target.id,
+                p.id === (target.slug || target.repack_id || target.id) ||
+                p.id === target.id,
             ),
           )
           .filter(Boolean) as RepackPost[];
@@ -3447,7 +3674,6 @@ const explicitlyUnreadPostIdsSet = new Set<string>();
 const allReadAtMap: Record<string, string> = {
   fitgirl: "",
   steamrip: "",
-  recomp: "",
 };
 
 /**
@@ -3488,10 +3714,6 @@ function persistCachedReadPostsToLocalStorage(): void {
       "fitrepacks_all_read_at_steamrip",
       allReadAtMap.steamrip || "",
     );
-    localStorage.setItem(
-      "fitrepacks_all_read_at_recomp",
-      allReadAtMap.recomp || "",
-    );
     // Persist per-post read timestamps so post-date changes invalidate stale reads
     localStorage.setItem(
       "fitrepacks_read_post_timestamps",
@@ -3507,7 +3729,7 @@ function persistCachedReadPostsToLocalStorage(): void {
 export function isPostReadInStorage(
   id: string,
   date?: string,
-  dataSource: "fitgirl" | "steamrip" | "recomp" = "fitgirl",
+  dataSource: "fitgirl" | "steamrip" = "fitgirl",
 ): boolean {
   if (!id) {return false;}
   const cleanId = String(id).trim();
@@ -3547,10 +3769,7 @@ export function isPostReadInStorage(
     const postTime = parseDateSafe(date);
     const markTime = parseDateSafe(allReadAt);
     if (!postTime || !markTime) {return true;}
-    // Allow 24h margin for timezone differences
-    if (postTime <= markTime + 86400000) {
-      // Check if the post has been updated after the global mark-all-read
-      // If post date is newer than allReadAt, it should appear as unread
+    if (postTime <= markTime) {
       return true;
     }
   }
@@ -3585,8 +3804,6 @@ async function syncReadPostsFromSQLite(): Promise<string[]> {
       if (fgAll) {allReadAtMap.fitgirl = fgAll;}
       const srAll = localStorage.getItem("fitrepacks_all_read_at_steamrip");
       if (srAll) {allReadAtMap.steamrip = srAll;}
-      const rcAll = localStorage.getItem("fitrepacks_all_read_at_recomp");
-      if (rcAll) {allReadAtMap.recomp = rcAll;}
       // Load per-post read timestamps
       const rawTimestamps = localStorage.getItem(
         "fitrepacks_read_post_timestamps",
@@ -3624,9 +3841,6 @@ async function syncReadPostsFromSQLite(): Promise<string[]> {
       const srAllSetting = await getAppSetting("all_read_at_steamrip");
       if (srAllSetting) {allReadAtMap.steamrip = srAllSetting;}
 
-      const rcAllSetting = await getAppSetting("all_read_at_recomp");
-      if (rcAllSetting) {allReadAtMap.recomp = rcAllSetting;}
-
       const unreadSetting = await getAppSetting("explicitly_unread_posts");
       if (unreadSetting) {
         try {
@@ -3655,7 +3869,7 @@ if (typeof window !== "undefined") {
 export function markPostAsRead(
   id: string,
   date?: string,
-  dataSource: "fitgirl" | "steamrip" | "recomp" = "fitgirl",
+  dataSource: "fitgirl" | "steamrip" = "fitgirl",
 ): boolean {
   if (!id) {return false;}
   const cleanId = String(id).trim();
@@ -3715,7 +3929,7 @@ export function markPostAsRead(
 export function togglePostReadState(
   id: string,
   date?: string,
-  dataSource: "fitgirl" | "steamrip" | "recomp" = "fitgirl",
+  dataSource: "fitgirl" | "steamrip" = "fitgirl",
 ): boolean {
   const cleanId = String(id).trim();
   const compositeId = buildPostCompositeId(cleanId, date);
@@ -3857,7 +4071,7 @@ export async function markPostsAsReadBatch(
  * Mark all repacks in the entire dataset as read
  */
 export async function markAllRepacksAsRead(
-  dataSource: "fitgirl" | "steamrip" | "recomp" = "fitgirl",
+  dataSource: "fitgirl" | "steamrip" = "fitgirl",
 ): Promise<void> {
   const now = new Date().toISOString();
   allReadAtMap[dataSource] = now;
@@ -3898,9 +4112,9 @@ const DATASET_STATS_CACHE_TTL_MS = 60 * 1000; // 60 seconds
  * Get total counts and read/unread metrics across the entire dataset via AlsaBase
  */
 export async function getRepackDatasetStats(
-  dataSource: "fitgirl" | "steamrip" | "recomp" = "fitgirl",
+  dataSource: "fitgirl" | "steamrip" = "fitgirl",
 ): Promise<RepackDatasetStats> {
-  const collectionName = dataSource === "fitgirl" ? "repacks" : dataSource;
+  const collectionName = dataSource === "fitgirl" ? "fitgirl_posts" : dataSource;
   if (cachedReadPostIds.length === 0) {
     await syncReadPostsFromSQLite();
   }
@@ -3908,33 +4122,6 @@ export async function getRepackDatasetStats(
   const cached = datasetStatsCache.get(collectionName);
   if (cached && Date.now() - cached.timestamp < DATASET_STATS_CACHE_TTL_MS) {
     return cached.stats;
-  }
-
-  if (dataSource === "recomp") {
-    try {
-      const posts = await getRecompCatalogPosts();
-      const totalCount = posts.length;
-      const readCount = posts.filter((p) =>
-        isPostReadInStorage(p.id, p.date, "recomp"),
-      ).length;
-      const stats: RepackDatasetStats = {
-        totalCount,
-        unreadCount: Math.max(0, totalCount - readCount),
-        readCount,
-        topMonthCount: 0,
-        topYearCount: 0,
-      };
-      datasetStatsCache.set("recomp", { stats, timestamp: Date.now() });
-      return stats;
-    } catch {
-      return {
-        totalCount: 0,
-        unreadCount: 0,
-        readCount: 0,
-        topMonthCount: 0,
-        topYearCount: 0,
-      };
-    }
   }
 
   if (dataSource === "steamrip") {
@@ -4043,18 +4230,21 @@ export async function getRepackDatasetStats(
           const isoDate = markDate.toISOString().replace("T", " ").slice(0, 19);
           const newerRes = await ab.collection(collectionName).getList(1, 100, {
             filter: `post_date > "${isoDate}"`,
-            fields: "id,repack_id,post_date",
+            fields: "id,slug,post_date",
             requestKey: null,
           });
           const newerItems = newerRes.items || [];
           const actualNewerUnread = newerItems.filter((p) => {
-            const id = p.repack_id || p.id;
+            const id = p.slug || p.repack_id || p.id;
             const date = String(p.post_date || "");
             return !isPostReadInStorage(id, date, dataSource);
           }).length;
 
           const distinctExplicitlyUnread = Array.from(explicitlyUnreadPostIdsSet).filter(
-            (id) => !newerItems.some((n) => n.id === id || n.repack_id === id),
+            (id) =>
+              !newerItems.some(
+                (n) => n.id === id || n.slug === id || n.repack_id === id,
+              ),
           ).length;
 
           unreadCount = Math.min(totalCount, actualNewerUnread + distinctExplicitlyUnread);

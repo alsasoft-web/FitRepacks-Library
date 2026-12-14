@@ -18,6 +18,7 @@ import {
   Progress,
   Tooltip,
   Group,
+  Select,
 } from "@mantine/core";
 import {
   Search,
@@ -32,6 +33,7 @@ import {
   Eye,
   EyeOff,
   RefreshCw,
+  LayoutGrid,
 } from "lucide-react";
 import { MapViewerProps, MapCategory, MapLocation } from "./types";
 import {
@@ -47,8 +49,10 @@ import {
   fetchAssetBlob,
   fetchAndCacheOfflineAsset,
   clearOfflineMapTileCache,
+  clearOfflineMapAssetsCache,
   DownloadProgress,
 } from "../../lib/offlineMapStore";
+import { clearWandMapCache } from "../../lib/wandMaps";
 import { openMapOverlay } from "../../lib/mapOverlay";
 import {
   saveLastOpenedMapSlug,
@@ -57,15 +61,138 @@ import {
 import { getMapFoundLocationIds, toggleMapFoundLocation } from "../../lib/db";
 import { MapGamepadController } from "./MapGamepadController";
 import { CategoryIcon } from "./CategoryIcon";
+import { getFallbackCategorySvg } from "../../lib/mapIconFallback";
 
 const TRANSPARENT_TILE =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='256' height='256' fill='none'/%3E";
 
+function normalizeHexColor(color?: string | null): string | undefined {
+  if (!color) {return undefined;}
+  const trimmed = String(color).trim();
+  if (!trimmed) {return undefined;}
+  return /^[0-9a-fA-F]{3,8}$/.test(trimmed) ? `#${trimmed}` : trimmed;
+}
+
+function isVideoMediaUrl(url: string, mediaItem?: any): boolean {
+  if (!url) {return false;}
+  if (mediaItem?.type === "video") {return true;}
+  return /game_map_pin_videos\//i.test(url) || /\.(mp4|webm|mov|m4v)(\?|$)/i.test(url);
+}
+
 function formatDescription(desc?: string | null): string {
   if (!desc) {return "No additional details available.";}
-  return String(desc)
+
+  const lines = String(desc).replace(/\r\n/g, "\n").split("\n");
+  const processed: string[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    // Skip empty headings like "#" or "##"
+    if (/^#{1,6}\s*$/.test(trimmed)) {
+      i++;
+      continue;
+    }
+
+    // Horizontal rules (***, ---, ___) -> skip if at start, otherwise subtle divider
+    if (/^([-*_])\1{2,}$/.test(trimmed)) {
+      if (processed.length > 0) {
+        processed.push('<hr style="border: none; border-top: 1px solid #262e42; margin: 6px 0;" />');
+      }
+      i++;
+      continue;
+    }
+
+    // Markdown tables (e.g. Wand's |Details| / | :---: | / |...|)
+    if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
+      const tableLines: string[] = [];
+      while (
+        i < lines.length &&
+        lines[i].trim().startsWith("|") &&
+        lines[i].trim().endsWith("|")
+      ) {
+        tableLines.push(lines[i].trim());
+        i++;
+      }
+
+      const parseRow = (row: string) =>
+        row
+          .slice(1, -1)
+          .split("|")
+          .map((c) => c.trim());
+
+      const isSeparatorRow = (cells: string[]) =>
+        cells.every((c) => /^:?-{2,}:?$/.test(c));
+
+      const nonSepRows = tableLines
+        .map(parseRow)
+        .filter((cells) => !isSeparatorRow(cells));
+
+      if (nonSepRows.length > 0) {
+        const colCount = nonSepRows[0].length;
+        if (colCount === 1) {
+          // Single-column Wand section card (e.g., Details / Location)
+          const [header, ...bodyRows] = nonSepRows;
+          if (header[0]) {
+            processed.push(
+              `<div style="font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px; color: #94a3b8; margin-top: 4px;">${header[0]}</div>`,
+            );
+          }
+          for (const r of bodyRows) {
+            if (r[0]) {
+              processed.push(`<div style="color: #e2e8f0; margin-bottom: 4px;">${r[0]}</div>`);
+            }
+          }
+        } else {
+          const [header, ...bodyRows] = nonSepRows;
+          const ths = header
+            .map(
+              (h) =>
+                `<th style="text-align: left; padding: 3px 6px; border-bottom: 1px solid #2a3347; color: #94a3b8; font-size: 10.5px; text-transform: uppercase;">${h}</th>`,
+            )
+            .join("");
+          const trs = bodyRows
+            .map(
+              (r) =>
+                `<tr>${r.map((c) => `<td style="padding: 3px 6px; border-bottom: 1px solid #1e2536;">${c}</td>`).join("")}</tr>`,
+            )
+            .join("");
+          processed.push(
+            `<table style="width: 100%; border-collapse: collapse; margin: 4px 0; font-size: 11.5px;"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>`,
+          );
+        }
+      }
+      continue;
+    }
+
+    // Markdown headings
+    const headingMatch = trimmed.match(/^(#{1,6})\s+(.+)$/);
+    if (headingMatch) {
+      processed.push(
+        `<div style="font-weight: 700; color: #f8fafc; margin: 4px 0 2px;">${headingMatch[2]}</div>`,
+      );
+      i++;
+      continue;
+    }
+
+    // Bullet points
+    const bulletMatch = trimmed.match(/^[-*]\s+(.+)$/);
+    if (bulletMatch) {
+      processed.push(`• ${bulletMatch[1]}`);
+      i++;
+      continue;
+    }
+
+    processed.push(line);
+    i++;
+  }
+
+  return processed
+    .join("\n")
     .replace(
-      /\[([^\]]+)\]\(([^)]*?(?:location_?ids?|location_?id|loc_?id|locations?)=(\d+)[^)]*)\)/gi,
+      /\[([^\]]+)\]\(([^)]*?(?:location_?ids?|location_?id|loc_?id|locations?)=([a-zA-Z0-9_-]+)[^)]*)\)/gi,
       (_match, title, _url, locId) =>
         `<button type="button" class="loc-ref-btn" data-loc-id="${locId}" title="Jump to ${title}">${title}</button>`,
     )
@@ -75,10 +202,10 @@ function formatDescription(desc?: string | null): string {
         `<button type="button" class="loc-ref-btn" data-loc-id="${locId}" title="Jump to ${title}">${title}</button>`,
     )
     .replace(
-      /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/gi,
+      /\[([^\]]+)\]\(((?:https?|wemod):\/\/[^\s)]+)\)/gi,
       (_match, title, url) => {
         const match = url.match(
-          /[?&#](?:location_?ids?|location_?id|loc_?id|locations?)=(\d+)/i,
+          /[?&#](?:location_?ids?|location_?id|loc_?id|locations?)=([a-zA-Z0-9_-]+)/i,
         );
         if (match) {
           return `<button type="button" class="loc-ref-btn" data-loc-id="${match[1]}" title="Jump to ${title}">${title}</button>`;
@@ -88,7 +215,7 @@ function formatDescription(desc?: string | null): string {
     )
     .replace(/\[([^\]]+)\]\(\/([^\s)]+)\)/gi, (_match, title, path) => {
       const match = path.match(
-        /[?&#](?:location_?ids?|location_?id|loc_?id|locations?)=(\d+)/i,
+        /[?&#](?:location_?ids?|location_?id|loc_?id|locations?)=([a-zA-Z0-9_-]+)/i,
       );
       if (match) {
         return `<button type="button" class="loc-ref-btn" data-loc-id="${match[1]}" title="Jump to ${title}">${title}</button>`;
@@ -102,6 +229,7 @@ function formatDescription(desc?: string | null): string {
     )
     .replace(/\*\*(.*?)\*\*/g, "<strong>$1</strong>")
     .replace(/\*(.*?)\*/g, "<em>$1</em>")
+    .replace(/\n{3,}/g, "\n\n")
     .replace(/\n/g, "<br>");
 }
 
@@ -121,6 +249,7 @@ export function MapViewer({
   isSidebarOpen: externalIsSidebarOpen,
   onSelectMap,
   onOpenOverlay,
+  onOpenAllMaps,
   onToggleSidebar,
   onCloseSidebar,
   onClose,
@@ -128,7 +257,9 @@ export function MapViewer({
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
   const markerGroupRef = useRef<L.LayerGroup | null>(null);
-  const markersMapRef = useRef<Map<string | number, L.Marker>>(new Map());
+  const canvasRendererRef = useRef<L.Canvas | null>(null);
+  const spriteImgElRef = useRef<HTMLImageElement | null>(null);
+  const markersMapRef = useRef<Map<string | number, any>>(new Map());
   const leafletModuleRef = useRef<typeof import("leaflet") | null>(null);
   const discoveredWorkingPatternRef = useRef<string | null>(null);
 
@@ -228,15 +359,19 @@ export function MapViewer({
     width: number;
     height: number;
   } | null>(null);
+  const [loadedIconNames, setLoadedIconNames] = useState<Set<string> | null>(null);
+  const [loadedIconGlyphs, setLoadedIconGlyphs] = useState<Record<string, string[]>>({});
   const abortRef = useRef<{ aborted: boolean }>({ aborted: false });
 
   const iconCacheRef = useRef<Map<string, L.DivIcon>>(new Map());
+  const fallbackSvgCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const pinBitmapCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const allMarkersRef = useRef<
     Array<{
       id: number | string;
       cId: string;
       loc: MapLocation;
-      marker: L.Marker;
+      marker: any;
     }>
   >([]);
 
@@ -298,16 +433,42 @@ export function MapViewer({
 
   // Normalization
   const categoriesById = useMemo(() => {
+    const groupColorById: Record<string, string> = {};
+    if (Array.isArray(mapData?.groups)) {
+      mapData.groups.forEach((g) => {
+        const gColor = normalizeHexColor(g.color);
+        if (gColor) {
+          groupColorById[String(g.id)] = gColor;
+        }
+      });
+    }
+
     const dict: Record<string, MapCategory> = {};
     if (Array.isArray(mapData?.categories)) {
       mapData.categories.forEach((c) => {
-        dict[String(c.id)] = c;
+        const resolvedColor =
+          normalizeHexColor(c.color) ||
+          normalizeHexColor(c.icon_color) ||
+          (c.group_id != null ? groupColorById[String(c.group_id)] : undefined);
+        dict[String(c.id)] = resolvedColor ? { ...c, color: resolvedColor } : c;
       });
     }
     if (Array.isArray(mapData?.groups)) {
       mapData.groups.forEach((g) => {
+        const gColor = normalizeHexColor(g.color);
         g.categories?.forEach((c) => {
-          dict[String(c.id)] = c;
+          const existing = dict[String(c.id)];
+          const resolvedColor =
+            normalizeHexColor(c.color) ||
+            normalizeHexColor(c.icon_color) ||
+            normalizeHexColor(existing?.color) ||
+            gColor;
+          dict[String(c.id)] = {
+            ...existing,
+            ...c,
+            group_id: c.group_id ?? g.id,
+            ...(resolvedColor ? { color: resolvedColor } : {}),
+          };
         });
       });
     }
@@ -781,6 +942,32 @@ export function MapViewer({
     iconCacheRef.current.clear();
   };
 
+  const handleClearCache = async () => {
+    if (!effectiveGameSlug || !effectiveMapSlug) {return;}
+    try {
+      await clearOfflineMapTileCache(effectiveGameSlug, effectiveMapSlug);
+      await deleteOfflineMap(effectiveGameSlug, effectiveMapSlug);
+      await clearOfflineMapAssetsCache(effectiveGameSlug);
+    } catch (_) {}
+    clearWandMapCache(effectiveGameSlug, effectiveMapSlug);
+    try {
+      localStorage.removeItem(`map_view_${effectiveGameSlug}_${effectiveMapSlug}`);
+    } catch (_) {}
+    setIsOfflineReady(false);
+    setOfflineSpriteUrl(null);
+    setDetectedSpriteDimensions(null);
+    setLoadedIconNames(null);
+    iconCacheRef.current.clear();
+    discoveredWorkingPatternRef.current = null;
+    if (mapInstanceRef.current) {
+      mapInstanceRef.current.eachLayer((layer: any) => {
+        if (typeof layer.redraw === "function") {
+          layer.redraw();
+        }
+      });
+    }
+  };
+
   const toggleFoundRef = useRef(toggleLocationFound);
   toggleFoundRef.current = toggleLocationFound;
 
@@ -875,20 +1062,37 @@ export function MapViewer({
       } else {
         const iconDash = (rawIcon || "miscellaneous").replace(/_/g, "-");
         const iconUnder = (rawIcon || "miscellaneous").replace(/-/g, "_");
-        const pinColor = cat?.color || cat?.icon_color || "#e03131";
-        const iconW = 28;
+        const pinColor =
+          normalizeHexColor(cat?.color) ||
+          normalizeHexColor(cat?.icon_color) ||
+          "#e03131";
+        const iconW = 27;
         const iconH = 36;
         const fallbackInitial = (rawTitle || "?").charAt(0).toUpperCase();
+        const hasWandIcon = Boolean(cat?.wandFont && cat?.wandGlyph);
+        const hasGlyphIcon = Boolean(
+          rawIcon &&
+            loadedIconNames &&
+            (loadedIconNames.has(iconDash) ||
+              loadedIconNames.has(iconUnder) ||
+              loadedIconNames.has(rawIcon)),
+        );
 
-        const pinSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 42" width="${iconW}" height="${iconH}" style="display: block; filter: drop-shadow(0 2px 4px rgba(0,0,0,0.6));"><path d="M16 0C7.163 0 0 7.163 0 16c0 10.5 14.2 24.8 14.8 25.4a1.7 1.7 0 0 0 2.4 0C17.8 40.8 32 26.5 32 16 32 7.163 24.837 0 16 0z" fill="${pinColor}"/><circle cx="16" cy="15" r="10" fill="#ffffff"/></svg>`;
+        const pinSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 42" width="${iconW}" height="${iconH}" style="display: block; filter: drop-shadow(0 2px 3px rgba(0,0,0,0.55));"><path d="M16 0.75C7.58 0.75 0.75 7.58 0.75 16c0 10.1 13.7 23.9 14.3 24.5a1.35 1.35 0 0 0 1.9 0C17.55 39.9 31.25 26.1 31.25 16 31.25 7.58 24.42 0.75 16 0.75z" fill="${pinColor}" stroke="rgba(0,0,0,0.35)" stroke-width="1"/></svg>`;
+
+        const innerIconHtml = hasWandIcon
+          ? `<span style="font-family: '${cat!.wandFont}', sans-serif; font-size: 13px; font-weight: normal; font-style: normal; font-variant-ligatures: normal; font-feature-settings: 'liga' 1, 'rlig' 1; color: #ffffff; line-height: 1; white-space: nowrap; display: inline-flex; align-items: center; justify-content: center;">${cat!.wandGlyph}</span>`
+          : hasGlyphIcon
+            ? `<span class="icon cat-icon icon-${iconDash}" style="font-size: 15px; color: #ffffff; line-height: 1;"><span class="path1"></span><span class="path2"></span><span class="path3"></span><span class="path4"></span><span class="path5"></span><span class="path6"></span><span class="path7"></span><span class="path8"></span></span>`
+            : getFallbackCategorySvg(rawIcon, rawTitle, 13, "#ffffff");
 
         icon = L.divIcon({
           className: "custom-div-icon",
           html: `
             <div class="mg-marker-pin ${isFound ? "is-found" : ""}" style="position: relative; width: ${iconW}px; height: ${iconH}px; cursor: pointer;">
               ${pinSvg}
-              <div style="position: absolute; top: 0; left: 0; width: ${iconW}px; height: 30px; display: flex; align-items: center; justify-content: center; pointer-events: none;">
-                <span class="cat-icon icon-${iconDash} icon-${iconUnder}" style="font-size: 13px; color: ${pinColor}; line-height: 1;">${fallbackInitial}</span>
+              <div style="position: absolute; top: 0; left: 0; width: ${iconW}px; height: 27px; display: flex; align-items: center; justify-content: center; pointer-events: none;">
+                ${innerIconHtml}
               </div>
             </div>
           `,
@@ -907,6 +1111,7 @@ export function MapViewer({
       categoriesById,
       offlineSpriteUrl,
       detectedSpriteDimensions,
+      loadedIconNames,
       isOfflineReady,
     ],
   );
@@ -948,129 +1153,178 @@ export function MapViewer({
         }
       };
 
-      // Check offline sprite, validating against remote markerImagesUrl
-      if (effectiveGameSlug) {
-        const remoteSpriteUrl =
-          mapData?.mapConfig?.markerImagesUrl ||
-          `https://media.mapgenie.io/v2/assets/prod/games/${effectiveGameSlug}/markers@2x.png`;
-
-        getValidOfflineSpriteUrl(effectiveGameSlug, remoteSpriteUrl).then((url) => {
-          if (!isCancelled) {
-            setOfflineSpriteUrl(url || null);
-            iconCacheRef.current.clear();
-          }
-        });
-      }
-
-      await Promise.all([
-        loadFont(
-          "icomoon",
-          [
-            mapData?.mapConfig?.icomoonUrl || "",
-            effectiveGameSlug
-              ? `https://cdn.mapgenie.io/fonts/${effectiveGameSlug}/icons/icomoon.woff`
-              : "",
-            effectiveGameSlug
-              ? `https://cdn.mapgenie.io/fonts/${effectiveGameSlug}/icons/icomoon.ttf`
-              : "",
-            effectiveGameSlug
-              ? `https://mapgenie.io/game-icons/${effectiveGameSlug}/icons.woff`
-              : "",
-          ].filter(Boolean),
-          `font_icomoon_${effectiveGameSlug}`,
-        ),
-        loadFont(
-          "mg-icons",
-          [
-            mapData?.mapConfig?.mgIconsUrl || "",
-            effectiveGameSlug
-              ? `https://cdn.mapgenie.io/fonts/${effectiveGameSlug}/icons/mg-icons.woff`
-              : "",
-            effectiveGameSlug
-              ? `https://cdn.mapgenie.io/fonts/${effectiveGameSlug}/icons/icomoon.ttf`
-              : "",
-            effectiveGameSlug
-              ? `https://mapgenie.io/game-icons/${effectiveGameSlug}/icons.ttf`
-              : "",
-          ].filter(Boolean),
-          `font_mg_icons_${effectiveGameSlug}`,
-        ),
-      ]);
-
-      const candidateCssUrls = [
-        mapData?.mapConfig?.iconsCssUrl || "",
-        ...(effectiveGameSlug
-          ? [
-              `https://cdn.mapgenie.io/css/themes/icons/${effectiveGameSlug}-icons.css`,
-              `https://cdn.mapgenie.io/css/themes/games/${effectiveGameSlug}.css`,
-              `https://cdn.mapgenie.io/css/themes/${effectiveGameSlug}.css`,
-              `https://cdn.mapgenie.io/css/themes/icons/${effectiveGameSlug}.css`,
-              `https://mapgenie.io/game-icons/${effectiveGameSlug}/icons.css`,
-              `https://media.mapgenie.io/v2/assets/prod/games/${effectiveGameSlug}/theme/theme.css`,
-              `https://media.mapgenie.io/v2/assets/prod/games/${effectiveGameSlug}/theme/v3/theme.css`,
-            ]
-          : []),
-      ].filter(Boolean);
-
-      let cssText =
-        (await getOfflineAssetText(`css_theme_${effectiveGameSlug}`)) || "";
-      if (!cssText) {
-        for (const url of candidateCssUrls) {
-          try {
-            const res = await fetch(url);
-            if (res.ok) {
-              const text = await res.text();
-              if (text && text.trim().length > 0) {
-                cssText = text;
-                if (effectiveGameSlug) {
-                  saveOfflineAsset(
-                    `css_theme_${effectiveGameSlug}`,
-                    cssText,
-                  ).catch(() => {});
-                }
-                break;
-              }
-            }
-          } catch (_) {}
-        }
-      }
-
-      if (isCancelled) {return;}
-
+      // Load Wand icon fonts directly when present and skip MapGenie sprite/CSS probing
+      const wandFonts = mapData?.mapConfig?.wandFonts;
+      const isWandMap = Boolean(wandFonts && Object.keys(wandFonts).length > 0);
+      let cssText = "";
       let iconRules = "";
-      if (cssText) {
-        iconRules += `\n${cssText}\n`;
-        const pathRegex =
-          /\.icon-([a-zA-Z0-9_-]+)\s+([.a-zA-Z0-9_-]+:before)\s*\{([^}]+)\}/g;
-        let pathMatch;
-        while ((pathMatch = pathRegex.exec(cssText)) !== null) {
-          const rawName = pathMatch[1];
-          const subSelector = pathMatch[2];
-          const body = pathMatch[3];
-          const dashed = rawName.replace(/_/g, "-");
-          const underscored = rawName.replace(/-/g, "_");
-          if (dashed !== rawName) {
-            iconRules += `\n.icon-${dashed} ${subSelector} { ${body} }`;
-          }
-          if (underscored !== rawName) {
-            iconRules += `\n.icon-${underscored} ${subSelector} { ${body} }`;
+      const parsedIconNames = new Set<string>();
+
+      if (isWandMap && wandFonts) {
+        await Promise.all(
+          Object.entries(wandFonts).map(([fontName, fontUrl]) =>
+            loadFont(fontName, [fontUrl]),
+          ),
+        );
+        if (isCancelled) {return;}
+        iconCacheRef.current.clear();
+        setLoadedIconNames(null);
+        setLoadedIconGlyphs({});
+      } else {
+        // Check offline sprite, validating against remote markerImagesUrl
+        if (effectiveGameSlug) {
+          const remoteSpriteUrl =
+            mapData?.mapConfig?.markerImagesUrl ||
+            `https://media.mapgenie.io/v2/assets/prod/games/${effectiveGameSlug}/markers@2x.png`;
+
+          getValidOfflineSpriteUrl(effectiveGameSlug, remoteSpriteUrl).then((url) => {
+            if (!isCancelled) {
+              setOfflineSpriteUrl(url || null);
+              iconCacheRef.current.clear();
+            }
+          });
+        }
+
+        await Promise.all([
+          loadFont(
+            "icomoon",
+            [
+              mapData?.mapConfig?.icomoonUrl || "",
+              effectiveGameSlug
+                ? `https://cdn.mapgenie.io/fonts/${effectiveGameSlug}/icons/icomoon.woff`
+                : "",
+              effectiveGameSlug
+                ? `https://cdn.mapgenie.io/fonts/${effectiveGameSlug}/icons/icomoon.ttf`
+                : "",
+              effectiveGameSlug
+                ? `https://mapgenie.io/game-icons/${effectiveGameSlug}/icons.woff`
+                : "",
+            ].filter(Boolean),
+            `font_icomoon_${effectiveGameSlug}`,
+          ),
+          loadFont(
+            "mg-icons",
+            [
+              mapData?.mapConfig?.mgIconsUrl || "",
+              effectiveGameSlug
+                ? `https://cdn.mapgenie.io/fonts/${effectiveGameSlug}/icons/mg-icons.woff`
+                : "",
+              effectiveGameSlug
+                ? `https://cdn.mapgenie.io/fonts/${effectiveGameSlug}/icons/icomoon.ttf`
+                : "",
+              effectiveGameSlug
+                ? `https://mapgenie.io/game-icons/${effectiveGameSlug}/icons.ttf`
+                : "",
+            ].filter(Boolean),
+            `font_mg_icons_${effectiveGameSlug}`,
+          ),
+        ]);
+
+        const candidateCssUrls = [
+          mapData?.mapConfig?.iconsCssUrl || "",
+          ...(effectiveGameSlug
+            ? [
+                `https://cdn.mapgenie.io/css/themes/icons/${effectiveGameSlug}-icons.css`,
+                `https://cdn.mapgenie.io/css/themes/games/${effectiveGameSlug}.css`,
+                `https://cdn.mapgenie.io/css/themes/${effectiveGameSlug}.css`,
+                `https://cdn.mapgenie.io/css/themes/icons/${effectiveGameSlug}.css`,
+                `https://mapgenie.io/game-icons/${effectiveGameSlug}/icons.css`,
+                `https://media.mapgenie.io/v2/assets/prod/games/${effectiveGameSlug}/theme/theme.css`,
+                `https://media.mapgenie.io/v2/assets/prod/games/${effectiveGameSlug}/theme/v3/theme.css`,
+              ]
+            : []),
+        ].filter(Boolean);
+
+        cssText =
+          (await getOfflineAssetText(`css_theme_${effectiveGameSlug}`)) || "";
+        if (!cssText) {
+          for (const url of candidateCssUrls) {
+            try {
+              const res = await fetch(url);
+              if (res.ok) {
+                const text = await res.text();
+                if (text && text.trim().length > 0 && !text.trim().startsWith("<")) {
+                  cssText = text;
+                  break;
+                }
+              }
+            } catch (_) {}
           }
         }
 
-        const iconRegex = /\.icon-([a-zA-Z0-9_-]+):before\s*\{([^}]+)\}/g;
-        let match;
-        while ((match = iconRegex.exec(cssText)) !== null) {
-          const rawName = match[1];
-          const body = match[2];
-          const dashed = rawName.replace(/_/g, "-");
-          const underscored = rawName.replace(/-/g, "_");
-          if (dashed !== rawName) {
-            iconRules += `\n.icon-${dashed}:before { ${body} }`;
+        if (isCancelled) {return;}
+
+        if (cssText) {
+          iconRules += `\n${cssText}\n`;
+          const parsedGlyphMap: Record<string, string[]> = {};
+          const extractGlyphChar = (cssBody: string): string => {
+            const hexMatch = cssBody.match(/content\s*:\s*["']\\([0-9a-fA-F]+)["']/i);
+            if (hexMatch) {
+              try {
+                return String.fromCodePoint(parseInt(hexMatch[1], 16));
+              } catch (_) {}
+            }
+            const rawMatch = cssBody.match(/content\s*:\s*["']([^"'\\]+)["']/i);
+            return rawMatch ? rawMatch[1] : "";
+          };
+
+          const pathRegex =
+            /\.icon-([a-zA-Z0-9_-]+)\s+([.a-zA-Z0-9_-]+:before)\s*\{([^}]+)\}/g;
+          let pathMatch;
+          while ((pathMatch = pathRegex.exec(cssText)) !== null) {
+            const rawName = pathMatch[1];
+            const subSelector = pathMatch[2];
+            const body = pathMatch[3];
+            const dashed = rawName.replace(/_/g, "-");
+            const underscored = rawName.replace(/-/g, "_");
+            parsedIconNames.add(rawName);
+            parsedIconNames.add(dashed);
+            parsedIconNames.add(underscored);
+            const ch = extractGlyphChar(body);
+            if (ch) {
+              const list = parsedGlyphMap[rawName] || [];
+              if (!list.includes(ch)) {
+                list.push(ch);
+              }
+              parsedGlyphMap[rawName] = list;
+              parsedGlyphMap[dashed] = list;
+              parsedGlyphMap[underscored] = list;
+            }
+            if (dashed !== rawName) {
+              iconRules += `\n.icon-${dashed} ${subSelector} { ${body} }`;
+            }
+            if (underscored !== rawName) {
+              iconRules += `\n.icon-${underscored} ${subSelector} { ${body} }`;
+            }
           }
-          if (underscored !== rawName) {
-            iconRules += `\n.icon-${underscored}:before { ${body} }`;
+
+          const iconRegex = /\.icon-([a-zA-Z0-9_-]+):before\s*\{([^}]+)\}/g;
+          let match;
+          while ((match = iconRegex.exec(cssText)) !== null) {
+            const rawName = match[1];
+            const body = match[2];
+            const dashed = rawName.replace(/_/g, "-");
+            const underscored = rawName.replace(/-/g, "_");
+            parsedIconNames.add(rawName);
+            parsedIconNames.add(dashed);
+            parsedIconNames.add(underscored);
+            const ch = extractGlyphChar(body);
+            if (ch) {
+              parsedGlyphMap[rawName] = [ch];
+              parsedGlyphMap[dashed] = [ch];
+              parsedGlyphMap[underscored] = [ch];
+            }
+            if (dashed !== rawName) {
+              iconRules += `\n.icon-${dashed}:before { ${body} }`;
+            }
+            if (underscored !== rawName) {
+              iconRules += `\n.icon-${underscored}:before { ${body} }`;
+            }
           }
+          setLoadedIconGlyphs(parsedGlyphMap);
         }
+        iconCacheRef.current.clear();
+        setLoadedIconNames(parsedIconNames.size > 0 ? parsedIconNames : null);
       }
 
       const fontOverrides = `
@@ -1127,9 +1381,10 @@ export function MapViewer({
           transform: scale(1.22) translateY(-3px);
           z-index: 9999 !important;
         }
-        .marker-icon.is-found {
-          opacity: 0.55;
-          filter: grayscale(0.6);
+        .marker-icon.is-found,
+        .mg-marker-pin.is-found {
+          opacity: 0.4;
+          filter: grayscale(0.65);
         }
         .mg-marker-pin {
           transition: transform 0.12s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.15s ease;
@@ -1628,12 +1883,72 @@ export function MapViewer({
 
       L.control.zoom({ position: "bottomright" }).addTo(map);
 
+      const tileBounds = primaryTileSet.bounds || (mapData?.mapConfig as any)?.bounds;
+
       const DatabaseTileLayer = L.TileLayer.extend({
         createTile: function (coords: any, done: any) {
           const tile = document.createElement("img");
           tile.alt = "";
           tile.setAttribute("role", "presentation");
           tile.draggable = false;
+
+          const handleTileLoad = () => {
+            if (
+              tile.src &&
+              tile.src.startsWith("http") &&
+              !mapData?.mapConfig?.tilePattern &&
+              !primaryTileSet.pattern &&
+              coords.x !== coords.y
+            ) {
+              const url = tile.src;
+              const xyRegex = new RegExp(
+                `/${coords.z}/${coords.x}/${coords.y}\\b`,
+              );
+              const yxRegex = new RegExp(
+                `/${coords.z}/${coords.y}/${coords.x}\\b`,
+              );
+              if (xyRegex.test(url)) {
+                discoveredWorkingPatternRef.current = url.replace(
+                  xyRegex,
+                  `/{z}/{x}/{y}`,
+                );
+              } else if (yxRegex.test(url)) {
+                discoveredWorkingPatternRef.current = url.replace(
+                  yxRegex,
+                  `/{z}/{y}/{x}`,
+                );
+              }
+            }
+            if (tile.src.startsWith("blob:")) {
+              const blobUrl = tile.src;
+              setTimeout(() => {
+                try {
+                  URL.revokeObjectURL(blobUrl);
+                } catch (_) {}
+              }, 1500);
+            }
+            L.Util.bind(this._tileOnLoad, this, done, tile)();
+          };
+
+          const zoomBounds = tileBounds?.[String(coords.z)];
+          if (
+            zoomBounds &&
+            ((zoomBounds.x &&
+              (coords.x < zoomBounds.x.min || coords.x > zoomBounds.x.max)) ||
+              (zoomBounds.y &&
+                (coords.y < zoomBounds.y.min || coords.y > zoomBounds.y.max)))
+          ) {
+            L.DomEvent.on(tile, "load", handleTileLoad);
+            tile.src = TRANSPARENT_TILE;
+            return tile;
+          }
+
+          const isTms = Boolean(
+            primaryTileSet.tms || mapData?.mapConfig?.tms,
+          );
+          const tileY = isTms
+            ? Math.pow(2, coords.z) - 1 - coords.y
+            : coords.y;
 
           const rawCandidates: string[] = [];
 
@@ -1642,15 +1957,17 @@ export function MapViewer({
             rawCandidates.push(
               mapData.mapConfig.tilePattern
                 .replace(/\{z\}/g, String(coords.z))
-                .replace(/\{y\}/g, String(coords.y))
+                .replace(/\{y\}/g, String(tileY))
                 .replace(/\{x\}/g, String(coords.x)),
             );
-            rawCandidates.push(
-              mapData.mapConfig.tilePattern
-                .replace(/\{z\}/g, String(coords.z))
-                .replace(/\{y\}/g, String(coords.x))
-                .replace(/\{x\}/g, String(coords.y)),
-            );
+            if (!primaryTileSet.pattern) {
+              rawCandidates.push(
+                mapData.mapConfig.tilePattern
+                  .replace(/\{z\}/g, String(coords.z))
+                  .replace(/\{y\}/g, String(coords.x))
+                  .replace(/\{x\}/g, String(tileY)),
+              );
+            }
           }
 
           // 2. Explicit pattern from primaryTileSet
@@ -1661,14 +1978,14 @@ export function MapViewer({
             rawCandidates.push(
               pat
                 .replace(/\{z\}/g, String(coords.z))
-                .replace(/\{y\}/g, String(coords.y))
+                .replace(/\{y\}/g, String(tileY))
                 .replace(/\{x\}/g, String(coords.x)),
             );
             rawCandidates.push(
               pat
                 .replace(/\{z\}/g, String(coords.z))
                 .replace(/\{y\}/g, String(coords.x))
-                .replace(/\{x\}/g, String(coords.y)),
+                .replace(/\{x\}/g, String(tileY)),
             );
           }
 
@@ -1710,6 +2027,7 @@ export function MapViewer({
               "default-v5",
               "default-v4",
               "default-v3",
+              "default-v2-converted",
               "default-v2",
               "default-v1",
               "default",
@@ -1734,73 +2052,30 @@ export function MapViewer({
             if (candidateIdx < candidateUrls.length) {
               const nextUrl = candidateUrls[candidateIdx++];
               tile.src = nextUrl;
-              // On-the-fly caching: download blob and save to IndexedDB so it's permanently ready offline
-              fetchAssetBlob(nextUrl)
-                .then((blob) => {
-                  if (blob && blob.size > 0) {
-                    saveOfflineAsset(offlineKey, blob).catch(() => {});
-                  }
-                })
-                .catch(() => {});
             } else {
               tile.src = TRANSPARENT_TILE;
-              done(null, tile);
             }
-          };
-
-          const handleTileLoad = () => {
-            if (
-              tile.src &&
-              tile.src.startsWith("http") &&
-              !mapData?.mapConfig?.tilePattern &&
-              !primaryTileSet.pattern &&
-              coords.x !== coords.y
-            ) {
-              const url = tile.src;
-              const xyRegex = new RegExp(
-                `/${coords.z}/${coords.x}/${coords.y}\\b`,
-              );
-              const yxRegex = new RegExp(
-                `/${coords.z}/${coords.y}/${coords.x}\\b`,
-              );
-              if (xyRegex.test(url)) {
-                discoveredWorkingPatternRef.current = url.replace(
-                  xyRegex,
-                  `/{z}/{x}/{y}`,
-                );
-              } else if (yxRegex.test(url)) {
-                discoveredWorkingPatternRef.current = url.replace(
-                  yxRegex,
-                  `/{z}/{y}/{x}`,
-                );
-              }
-            }
-            if (tile.src.startsWith("blob:")) {
-              const blobUrl = tile.src;
-              setTimeout(() => {
-                try {
-                  URL.revokeObjectURL(blobUrl);
-                } catch (_) {}
-              }, 1500);
-            }
-            L.Util.bind(this._tileOnLoad, this, done, tile)();
           };
 
           L.DomEvent.on(tile, "load", handleTileLoad);
           L.DomEvent.on(tile, "error", tryNextUrl);
 
-          const offlineKey = `tile_v3_${effectiveGameSlug}_${effectiveMapSlug}_${coords.z}_${coords.x}_${coords.y}`;
-          getOfflineAssetUrl(offlineKey)
-            .then((url) => {
-              if (url && !isCancelled) {
-                tile.src = url;
-              } else {
+          if (isOfflineReady) {
+            const offlineKey = `tile_v3_${effectiveGameSlug}_${effectiveMapSlug}_${coords.z}_${coords.x}_${coords.y}`;
+            getOfflineAssetUrl(offlineKey)
+              .then((url) => {
+                if (url && !isCancelled) {
+                  tile.src = url;
+                } else {
+                  tryNextUrl();
+                }
+              })
+              .catch(() => {
                 tryNextUrl();
-              }
-            })
-            .catch(() => {
-              tryNextUrl();
-            });
+              });
+          } else {
+            tryNextUrl();
+          }
 
           return tile;
         },
@@ -1822,12 +2097,23 @@ export function MapViewer({
         maxNativeZoom,
         tileSize: 256,
         noWrap: true,
-        keepBuffer: 12,
-        updateWhenIdle: false,
-        updateWhenZooming: true,
-        updateInterval: 25,
+        keepBuffer: 3,
+        updateWhenIdle: true,
+        updateWhenZooming: false,
       }).addTo(map);
 
+      const renderer = L.canvas({ padding: 0.5 }) as any;
+      renderer._onAnimZoom = function () {
+        if (this._container) {
+          this._container.style.opacity = "0";
+        }
+      };
+      map.on("zoomend", () => {
+        if (renderer._container) {
+          renderer._container.style.opacity = "1";
+        }
+      });
+      canvasRendererRef.current = renderer;
       markerGroupRef.current = L.layerGroup().addTo(map);
       mapInstanceRef.current = map;
       setMapReady((v) => v + 1);
@@ -1900,6 +2186,7 @@ export function MapViewer({
         markerGroupRef.current.clearLayers();
         markerGroupRef.current = null;
       }
+      canvasRendererRef.current = null;
       if (mapInstanceRef.current) {
         mapInstanceRef.current.remove();
         mapInstanceRef.current = null;
@@ -1914,6 +2201,7 @@ export function MapViewer({
     if (!mapReady || !L) {return;}
 
     iconCacheRef.current.clear();
+    pinBitmapCacheRef.current.clear();
     markersMapRef.current.clear();
     const created: typeof allMarkersRef.current = [];
 
@@ -1923,6 +2211,182 @@ export function MapViewer({
       locMinLng = Infinity,
       locMaxLng = -Infinity;
     let validLocCount = 0;
+
+    // 1. Build all markers once when map and data are ready (Canvas-rendered for 60fps)
+    const renderer = canvasRendererRef.current || L.canvas({ padding: 0.5 });
+    canvasRendererRef.current = renderer;
+
+    const spriteMap = mapData?.mapConfig?.markerSpritePositions || {};
+    const liveSpriteUrl =
+      mapData?.mapConfig?.markerImagesUrl ||
+      (effectiveGameSlug
+        ? `https://media.mapgenie.io/v2/assets/prod/games/${effectiveGameSlug}/markers@2x.png`
+        : "");
+    const effectiveSpriteUrl = isOfflineReady
+      ? (offlineSpriteUrl || liveSpriteUrl)
+      : (liveSpriteUrl || offlineSpriteUrl);
+
+    if (effectiveSpriteUrl && Object.keys(spriteMap).length > 0) {
+      if (!spriteImgElRef.current || spriteImgElRef.current.src !== effectiveSpriteUrl) {
+        const img = new Image();
+        img.onload = () => {
+          pinBitmapCacheRef.current.clear();
+          markerGroupRef.current?.eachLayer((l: any) => l.redraw?.());
+        };
+        img.src = effectiveSpriteUrl;
+        spriteImgElRef.current = img;
+      }
+    } else {
+      spriteImgElRef.current = null;
+    }
+
+    const mgPinPath = new Path2D(
+      "M16 0.75C7.58 0.75 0.75 7.58 0.75 16c0 10.1 13.7 23.9 14.3 24.5a1.35 1.35 0 0 0 1.9 0C17.55 39.9 31.25 26.1 31.25 16 31.25 7.58 24.42 0.75 16 0.75z",
+    );
+
+    const getPinBitmap = (opt: any): HTMLCanvasElement | null => {
+      const spImg: HTMLImageElement | null = spriteImgElRef.current;
+      const spriteReady = Boolean(opt.spritePos && spImg && spImg.complete && spImg.naturalWidth > 0);
+      const fbImg: HTMLImageElement | null = opt.fallbackImg || null;
+      const fbReady = Boolean(fbImg && fbImg.complete && fbImg.naturalWidth > 0);
+      const glyphKey = Array.isArray(opt.mgGlyph) ? opt.mgGlyph.join("") : "";
+      const cacheKey = `${opt.cId}|${opt.isFound ? 1 : 0}|${spriteReady ? 1 : 0}|${fbReady ? 1 : 0}|${glyphKey}|${opt.wandGlyph || ""}`;
+      const existing = pinBitmapCacheRef.current.get(cacheKey);
+      if (existing) {return existing;}
+
+      const c = document.createElement("canvas");
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const cw = 34;
+      const ch = 44;
+      c.width = cw * dpr;
+      c.height = ch * dpr;
+      const bctx = c.getContext("2d");
+      if (!bctx) {return null;}
+
+      bctx.scale(dpr, dpr);
+      bctx.globalAlpha = opt.isFound ? 0.35 : 1;
+
+      const ax = cw / 2;
+      const ay = ch - 5;
+
+      if (spriteReady && spImg) {
+        const sp = opt.spritePos;
+        const dw = opt.iconW || 26;
+        const dh = opt.iconH || 34;
+        bctx.drawImage(spImg, sp.x, sp.y, sp.sw, sp.sh, ax - dw / 2, ay - dh, dw, dh);
+        pinBitmapCacheRef.current.set(cacheKey, c);
+        return c;
+      }
+
+      const scale = 27 / 32;
+      bctx.save();
+      bctx.translate(ax - 13.5, ay - 35.5);
+      bctx.scale(scale, scale);
+
+      bctx.shadowColor = "rgba(0, 0, 0, 0.55)";
+      bctx.shadowBlur = 3;
+      bctx.shadowOffsetY = 2;
+      bctx.fillStyle = opt.fillColor || "#e03131";
+      bctx.fill(mgPinPath);
+
+      bctx.shadowColor = "transparent";
+      bctx.lineWidth = 1 / scale;
+      bctx.strokeStyle = "rgba(0, 0, 0, 0.35)";
+      bctx.stroke(mgPinPath);
+      bctx.restore();
+
+      const cx = ax;
+      const cy = ay - 22;
+      bctx.fillStyle = "#ffffff";
+      bctx.textAlign = "center";
+      bctx.textBaseline = "middle";
+      if (opt.wandFont && opt.wandGlyph) {
+        bctx.font = `14px "${opt.wandFont}", sans-serif`;
+        bctx.fillText(opt.wandGlyph, cx, cy + 0.5);
+      } else if (Array.isArray(opt.mgGlyph) && opt.mgGlyph.length > 0) {
+        bctx.font = `15px "icomoon", "mg-icons", sans-serif`;
+        for (const gChar of opt.mgGlyph) {
+          bctx.fillText(gChar, cx, cy + 0.5);
+        }
+      } else if (fbReady && fbImg) {
+        bctx.drawImage(fbImg, cx - 7, cy - 7, 14, 14);
+      } else if (opt.fallbackChar) {
+        bctx.font = "bold 11px -apple-system, BlinkMacSystemFont, sans-serif";
+        bctx.fillText(opt.fallbackChar, cx, cy + 0.5);
+      }
+
+      pinBitmapCacheRef.current.set(cacheKey, c);
+      return c;
+    };
+
+    const CanvasPinMarker = (L.CircleMarker as any).extend({
+      setFound(found: boolean) {
+        this.options.isFound = found;
+        this.redraw();
+      },
+      _updateBounds() {
+        const w = this._clickTolerance();
+        const halfW = (this.options.iconW ? this.options.iconW / 2 : 15) + w;
+        const topH = (this.options.iconH || 38) + w;
+        this._pxBounds = new L.Bounds(
+          this._point.subtract([halfW, topH]),
+          this._point.add([halfW, 4 + w]),
+        );
+      },
+      _containsPoint(p: L.Point) {
+        const opt = this.options;
+        if (opt.spritePos && opt.iconW && opt.iconH) {
+          const left = this._point.x - opt.iconW / 2 - this._clickTolerance();
+          const right = this._point.x + opt.iconW / 2 + this._clickTolerance();
+          const top = this._point.y - opt.iconH - this._clickTolerance();
+          const bottom = this._point.y + this._clickTolerance();
+          return p.x >= left && p.x <= right && p.y >= top && p.y <= bottom;
+        }
+        const cx = this._point.x;
+        const cy = this._point.y - 22.5;
+        const dx = p.x - cx;
+        const dy = p.y - cy;
+        const tol = 14 + this._clickTolerance();
+        if (dx * dx + dy * dy <= tol * tol) {return true;}
+        return p.distanceTo(this._point) <= 10 + this._clickTolerance();
+      },
+      _updatePath() {
+        const ctx: CanvasRenderingContext2D | undefined = this._renderer?._ctx;
+        if (!ctx || this._empty()) {return;}
+        const p = this._point;
+        const bmp = getPinBitmap(this.options);
+        if (!bmp) {return;}
+        ctx.drawImage(bmp, Math.round(p.x - 17), Math.round(p.y - 39), 34, 44);
+      },
+    });
+
+    const resolveSprite = (cId: string) => {
+      const cat = categoriesById[cId];
+      const rawIcon = cat?.icon || "";
+      const rawTitle = cat?.title || "";
+      const sp =
+        spriteMap[cId] ||
+        (rawIcon
+          ? spriteMap[rawIcon] ||
+            spriteMap[rawIcon.toLowerCase()] ||
+            spriteMap[rawIcon.replace(/-/g, "_")] ||
+            spriteMap[rawIcon.replace(/_/g, "-")]
+          : undefined) ||
+        (rawTitle
+          ? spriteMap[rawTitle.toLowerCase().trim()] ||
+            spriteMap[rawTitle.toLowerCase().trim().replace(/\s+/g, "_")] ||
+            spriteMap[rawTitle.toLowerCase().trim().replace(/\s+/g, "-")] ||
+            spriteMap[rawTitle.toLowerCase().trim().replace(/['’]/g, "").replace(/\s+/g, "_")] ||
+            spriteMap[rawTitle.toLowerCase().trim().replace(/['’]/g, "").replace(/\s+/g, "-")]
+          : undefined);
+      if (!sp) {return null;}
+      const pr = sp.pixelRatio || 2;
+      return {
+        spritePos: { x: sp.x, y: sp.y, sw: sp.width || 66, sh: sp.height || 88 },
+        iconW: (sp.width || 66) / pr,
+        iconH: (sp.height || 88) / pr,
+      };
+    };
 
     normalizedLocations.forEach((loc) => {
       const lat =
@@ -1945,16 +2409,55 @@ export function MapViewer({
 
       const cId = String(loc.category_id);
       const isFound = foundIdsRef.current.has(loc.id);
-      const icon = getIcon(cId, isFound, L);
+      const cat = categoriesById[cId];
+      const pinColor =
+        normalizeHexColor(cat?.color) ||
+        normalizeHexColor(cat?.icon_color) ||
+        "#e03131";
+      const spInfo = resolveSprite(cId);
+      const rawIcon = cat?.icon || "";
+      const mgGlyph =
+        (rawIcon &&
+          (loadedIconGlyphs[rawIcon] ||
+            loadedIconGlyphs[rawIcon.replace(/_/g, "-")] ||
+            loadedIconGlyphs[rawIcon.replace(/-/g, "_")])) ||
+        null;
 
-      const marker = L.marker([lat, lng], { icon, riseOnHover: true });
+      const fallbackKey = `${rawIcon}|${cat?.title || ""}`;
+      let fallbackImg = fallbackSvgCacheRef.current.get(fallbackKey);
+      if (!fallbackImg) {
+        const svgStr = getFallbackCategorySvg(rawIcon, cat?.title || "", 14, "#ffffff");
+        fallbackImg = new Image();
+        fallbackImg.onload = () => {
+          pinBitmapCacheRef.current.clear();
+          markerGroupRef.current?.eachLayer((l: any) => l.redraw?.());
+        };
+        fallbackImg.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgStr)}`;
+        fallbackSvgCacheRef.current.set(fallbackKey, fallbackImg);
+      }
+
+      const marker = new CanvasPinMarker([lat, lng], {
+        renderer,
+        cId,
+        radius: 11,
+        fillColor: pinColor,
+        isFound,
+        wandFont: cat?.wandFont || "",
+        wandGlyph: cat?.wandGlyph || "",
+        mgGlyph,
+        fallbackImg,
+        fallbackChar: (cat?.title || "?").charAt(0).toUpperCase(),
+        spritePos: spInfo?.spritePos || null,
+        iconW: spInfo?.iconW || 26,
+        iconH: spInfo?.iconH || 34,
+      });
       markersMapRef.current.set(loc.id, marker);
       markersMapRef.current.set(String(loc.id), marker);
       if (loc.title) {
         markersMapRef.current.set(loc.title.toLowerCase().trim(), marker);
       }
 
-      marker.on("contextmenu", (e) => {
+      marker.on("contextmenu", (e: L.LeafletMouseEvent) => {
         if (e.originalEvent) {
           L.DomEvent.preventDefault(e.originalEvent);
           L.DomEvent.stopPropagation(e.originalEvent);
@@ -1990,23 +2493,31 @@ export function MapViewer({
           let mediaHtml = "";
           if (loc.media && loc.media.length > 0) {
             const firstMedia = loc.media[0];
-            const imgUrl =
+            const mediaUrl =
               firstMedia.url ||
               (firstMedia.file_name
                 ? `https://media.mapgenie.io/storage/media/${firstMedia.file_name}`
                 : "");
-            if (imgUrl) {
-              mediaHtml = `
-                <div class="popup-media-container" style="position: relative; margin-bottom: 8px; border-radius: 6px; overflow: hidden; max-height: 130px; background: #06080c; border: 1px solid #232a3b; cursor: pointer;">
-                  <img class="popup-media-img" data-img-url="${imgUrl}" src="${imgUrl}" alt="${firstMedia.title || "Preview"}" style="width: 100%; height: 100%; object-fit: cover; display: block;"/>
-                </div>
-              `;
+            if (mediaUrl) {
+              if (isVideoMediaUrl(mediaUrl, firstMedia)) {
+                mediaHtml = `
+                  <div class="popup-media-container" style="position: relative; margin-bottom: 8px; border-radius: 6px; overflow: hidden; background: #000000; border: 1px solid #232a3b;">
+                    <video class="popup-media-video" src="${mediaUrl}" controls autoplay muted loop playsinline preload="metadata" style="width: 100%; max-height: 150px; display: block; background: #000000;"></video>
+                  </div>
+                `;
+              } else {
+                mediaHtml = `
+                  <div class="popup-media-container" style="position: relative; margin-bottom: 8px; border-radius: 6px; overflow: hidden; max-height: 130px; background: #06080c; border: 1px solid #232a3b; cursor: pointer;">
+                    <img class="popup-media-img" data-img-url="${mediaUrl}" src="${mediaUrl}" alt="${firstMedia.title || "Preview"}" style="width: 100%; height: 100%; object-fit: cover; display: block;"/>
+                  </div>
+                `;
+              }
             }
           }
 
           container.innerHTML = `
             <div>
-              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px;">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; padding-right: 18px;">
                 <span style="display: inline-block; font-size: 11px; font-weight: 700; text-transform: uppercase; color: ${catColor}; letter-spacing: 0.8px; font-family: 'Oswald', sans-serif;">
                   ${categoryTitle}
                 </span>
@@ -2074,14 +2585,14 @@ export function MapViewer({
 
           if (loc.media && loc.media.length > 0) {
             const mediaEl = container.querySelector(".popup-media-container");
-            if (mediaEl) {
+            const activeImg = container.querySelector(
+              ".popup-media-img",
+            ) as HTMLImageElement | null;
+            if (mediaEl && activeImg) {
               mediaEl.addEventListener("click", () => {
-                const activeImg = container.querySelector(
-                  ".popup-media-img",
-                ) as HTMLImageElement | null;
                 const firstMedia = loc.media![0];
                 const imgUrl =
-                  activeImg?.src ||
+                  activeImg.src ||
                   firstMedia.url ||
                   (firstMedia.file_name
                     ? `https://media.mapgenie.io/storage/media/${firstMedia.file_name}`
@@ -2161,13 +2672,43 @@ export function MapViewer({
           {return;}
       }
 
-      // Ensure icon reflects current found status
-      const icon = getIcon(item.cId, isFound, L);
-      item.marker.setIcon(icon);
+      // Ensure pin reflects current found status
+      if (typeof item.marker.setFound === "function") {
+        item.marker.setFound(isFound);
+      } else if (typeof item.marker.setIcon === "function") {
+        const icon = getIcon(item.cId, isFound, L);
+        item.marker.setIcon(icon);
+      }
 
       layerGroup.addLayer(item.marker);
     });
   }, [categoryState, foundIds, hideFound, debouncedSearch, mapReady, getIcon]);
+
+  // 3. Update MapGenie icomoon glyphs on existing canvas markers once CSS/fonts finish loading
+  useEffect(() => {
+    if (!loadedIconGlyphs || Object.keys(loadedIconGlyphs).length === 0) {return;}
+    const applyGlyphs = () => {
+      pinBitmapCacheRef.current.clear();
+      allMarkersRef.current.forEach((item) => {
+        const cat = categoriesById[item.cId];
+        const rawIcon = cat?.icon || "";
+        if (!rawIcon || !item.marker?.options) {return;}
+        const mgGlyph =
+          loadedIconGlyphs[rawIcon] ||
+          loadedIconGlyphs[rawIcon.replace(/_/g, "-")] ||
+          loadedIconGlyphs[rawIcon.replace(/-/g, "_")] ||
+          null;
+        if (mgGlyph) {
+          item.marker.options.mgGlyph = mgGlyph;
+          item.marker.redraw?.();
+        }
+      });
+    };
+    applyGlyphs();
+    if (typeof document !== "undefined" && document.fonts?.ready) {
+      document.fonts.ready.then(applyGlyphs).catch(() => {});
+    }
+  }, [loadedIconGlyphs, categoriesById]);
 
   const totalLocations = normalizedLocations.length;
   const totalFound = useMemo(() => {
@@ -2244,7 +2785,7 @@ export function MapViewer({
         }
         return {
           ...g,
-          categories: cats,
+          categories: cats.map((c) => categoriesById[String(c.id)] || c),
         };
       });
     }
@@ -2346,6 +2887,24 @@ export function MapViewer({
               cursor: isOverlay ? "grab" : undefined,
             }}
           >
+            {onOpenAllMaps && (
+              <Tooltip label="All Maps Catalog" position="right">
+                <ActionIcon
+                  size="sm"
+                  variant="subtle"
+                  color="gray"
+                  pos="absolute"
+                  top={8}
+                  left={8}
+                  onClick={onOpenAllMaps}
+                  title="Open All Maps List"
+                  style={{ cursor: "pointer", zIndex: 10, color: "#cbd5e1" }}
+                >
+                  <LayoutGrid size={15} color="#cbd5e1" />
+                </ActionIcon>
+              </Tooltip>
+            )}
+
             <ActionIcon
               size="sm"
               variant="subtle"
@@ -2371,7 +2930,19 @@ export function MapViewer({
                 fontFamily: "'Oswald', 'Arial Narrow', sans-serif",
               }}
             >
-              {gameTitle || effectiveGameSlug.replace(/-/g, " ")} MAP
+              {gameTitle || effectiveGameSlug.replace(/-/g, " ")} MAP{" "}
+              <Text
+                component="span"
+                style={{
+                  fontSize: 13,
+                  fontWeight: 700,
+                  color: (mapData as any)?.source === "wand" || mapData?.mapConfig?.wandFonts ? "#c4b5fd" : "#38bdf8",
+                  verticalAlign: "middle",
+                  letterSpacing: 0.5,
+                }}
+              >
+                {(mapData as any)?.source === "wand" || mapData?.mapConfig?.wandFonts ? "Wand" : "MapGenie"}
+              </Text>
             </Text>
 
             <Text
@@ -2565,26 +3136,50 @@ export function MapViewer({
                   </Flex>
                 )
               ) : (
-                <Button
-                  variant="filled"
-                  size="xs"
-                  fullWidth
-                  leftSection={<Download size={13} />}
-                  onClick={handleStartDownload}
-                  style={{
-                    backgroundColor: "#0c1424",
-                    border: "1px solid #243454",
-                    color: "#93c5fd",
-                    fontSize: 11,
-                    fontWeight: 700,
-                    letterSpacing: 0.8,
-                    height: 28,
-                    borderRadius: 4,
-                    fontFamily: "'Oswald', 'Arial Narrow', sans-serif",
-                  }}
-                >
-                  DOWNLOAD OFFLINE MAP
-                </Button>
+                <Flex gap={6}>
+                  <Button
+                    variant="filled"
+                    size="xs"
+                    style={{
+                      flex: 1,
+                      backgroundColor: "#0c1424",
+                      border: "1px solid #243454",
+                      color: "#93c5fd",
+                      fontSize: 11,
+                      fontWeight: 700,
+                      letterSpacing: 0.8,
+                      height: 28,
+                      borderRadius: 4,
+                      fontFamily: "'Oswald', 'Arial Narrow', sans-serif",
+                    }}
+                    leftSection={<Download size={13} />}
+                    onClick={handleStartDownload}
+                  >
+                    DOWNLOAD OFFLINE MAP
+                  </Button>
+                  <Tooltip label="Clear cached tiles & saved map view" position="bottom">
+                    <Button
+                      variant="filled"
+                      size="xs"
+                      onClick={handleClearCache}
+                      style={{
+                        backgroundColor: "#1f1215",
+                        border: "1px solid #4c1d24",
+                        color: "#fca5a5",
+                        fontSize: 11,
+                        fontWeight: 700,
+                        letterSpacing: 0.6,
+                        height: 28,
+                        paddingInline: 10,
+                        borderRadius: 4,
+                        fontFamily: "'Oswald', 'Arial Narrow', sans-serif",
+                      }}
+                      leftSection={<Trash2 size={12} />}
+                    >
+                      CLEAR CACHE
+                    </Button>
+                  </Tooltip>
+                </Flex>
               )}
             </Box>
           </Box>
@@ -2799,6 +3394,7 @@ export function MapViewer({
                             spriteImgUrl={spriteImgUrl}
                             spriteWidth={spriteWidth}
                             spriteHeight={spriteHeight}
+                            loadedIconNames={loadedIconNames}
                             isVisible={isVisible}
                             size={18}
                           />
@@ -2950,8 +3546,8 @@ export function MapViewer({
           onShowAllCategories={showAllCategories}
           onHideAllCategories={hideAllCategories}
           onToggleSidebar={handleToggleSidebar}
-          minZoom={customMinZoom ?? 0}
-          maxZoom={customMaxZoom ?? 20}
+          minZoom={mapInstanceRef.current?.getMinZoom() ?? customMinZoom ?? 0}
+          maxZoom={mapInstanceRef.current?.getMaxZoom() ?? customMaxZoom ?? 20}
           isOverlay={isOverlay}
           availableMaps={availableMaps}
           currentMapSlug={currentMapSlug || effectiveMapSlug}
@@ -3048,83 +3644,154 @@ export function MapViewer({
               </Tooltip>
             )}
 
-            {/* Sub-map Switcher (In normal modal view) */}
-            {!isOverlay && availableMaps && availableMaps.length > 1 && (
-              <Box
-                onWheel={(e) => {
-                  if (e.deltaY !== 0) {
-                    e.currentTarget.scrollLeft += e.deltaY;
+            {/* Source Switcher (MapGenie vs Wand with map & location counts) */}
+            {!isOverlay && availableMaps && (() => {
+              const mgList = availableMaps.filter((m) => m.source !== "wand");
+              const wandList = availableMaps.filter((m) => m.source === "wand");
+              if (mgList.length === 0 || wandList.length === 0) {return null;}
+              const activeSrc: "mapgenie" | "wand" =
+                (mapData as any)?.source === "wand" || mapData?.mapConfig?.wandFonts
+                  ? "wand"
+                  : "mapgenie";
+              const mgLocs = mgList.reduce((s, m) => s + (m.locations_count || 0), 0);
+              const wandLocs = wandList.reduce((s, m) => s + (m.locations_count || 0), 0);
+              const switchToSource = (src: "mapgenie" | "wand") => {
+                if (src === activeSrc) {return;}
+                const pool = src === "wand" ? wandList : mgList;
+                const curTitle = (availableMaps.find((m) => m.slug === (currentMapSlug || effectiveMapSlug))?.title || "").toLowerCase();
+                const target = pool.find((m) => m.title.toLowerCase() === curTitle) || pool[0];
+                if (target) {
+                  if (effectiveGameSlug) {
+                    saveLastOpenedMapSlug(effectiveGameSlug, target.slug);
                   }
+                  onSelectMap?.(target.slug);
+                }
+              };
+              return (
+                <Group
+                  gap={2}
+                  style={{
+                    backgroundColor: "rgba(12, 14, 18, 0.92)",
+                    border: "1px solid #262b36",
+                    borderRadius: 8,
+                    padding: 3,
+                    height: 34,
+                    boxShadow: "0 4px 16px rgba(0,0,0,0.5)",
+                    backdropFilter: "blur(8px)",
+                    flexShrink: 0,
+                  }}
+                >
+                  <UnstyledButton
+                    onClick={() => switchToSource("mapgenie")}
+                    style={{
+                      padding: "0 10px",
+                      height: "100%",
+                      borderRadius: 6,
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 5,
+                      backgroundColor: activeSrc === "mapgenie" ? "rgba(14, 116, 144, 0.9)" : "transparent",
+                      color: activeSrc === "mapgenie" ? "#ffffff" : "#94a3b8",
+                      fontFamily: "'Oswald', 'Arial Narrow', sans-serif",
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      letterSpacing: 0.5,
+                      textTransform: "uppercase",
+                    }}
+                  >
+                    <span>MapGenie</span>
+                    <span style={{ opacity: 0.85, fontSize: 10 }}>
+                      ({mgList.length}m · {mgLocs.toLocaleString()})
+                    </span>
+                  </UnstyledButton>
+                  <UnstyledButton
+                    onClick={() => switchToSource("wand")}
+                    style={{
+                      padding: "0 10px",
+                      height: "100%",
+                      borderRadius: 6,
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 5,
+                      backgroundColor: activeSrc === "wand" ? "rgba(109, 40, 217, 0.9)" : "transparent",
+                      color: activeSrc === "wand" ? "#ffffff" : "#94a3b8",
+                      fontFamily: "'Oswald', 'Arial Narrow', sans-serif",
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      letterSpacing: 0.5,
+                      textTransform: "uppercase",
+                    }}
+                  >
+                    <span>Wand</span>
+                    <span style={{ opacity: 0.85, fontSize: 10 }}>
+                      ({wandList.length}m · {wandLocs.toLocaleString()})
+                    </span>
+                  </UnstyledButton>
+                </Group>
+              );
+            })()}
+
+            {/* Sub-map Switcher (In normal modal view) */}
+            {!isOverlay && availableMaps && (() => {
+              const activeSrc: "mapgenie" | "wand" =
+                (mapData as any)?.source === "wand" || mapData?.mapConfig?.wandFonts
+                  ? "wand"
+                  : "mapgenie";
+              const mgList = availableMaps.filter((m) => m.source !== "wand");
+              const wandList = availableMaps.filter((m) => m.source === "wand");
+              const hasBoth = mgList.length > 0 && wandList.length > 0;
+              const scopedMaps = hasBoth
+                ? (activeSrc === "wand" ? wandList : mgList)
+                : availableMaps;
+              if (scopedMaps.length <= 1) {return null;}
+              return (
+              <Select
+                size="xs"
+                radius="md"
+                allowDeselect={false}
+                searchable={scopedMaps.length > 6}
+                value={currentMapSlug || effectiveMapSlug}
+                onChange={(val) => {
+                  if (!val) {return;}
+                  if (effectiveGameSlug) {
+                    saveLastOpenedMapSlug(effectiveGameSlug, val);
+                  }
+                  onSelectMap?.(val);
                 }}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 4,
-                  backgroundColor: "rgba(12, 14, 18, 0.92)",
-                  padding: "3px 4px",
-                  borderRadius: 8,
-                  border: "1px solid #262b36",
-                  boxShadow: "0 4px 16px rgba(0,0,0,0.5)",
-                  backdropFilter: "blur(8px)",
-                  overflowX: "auto",
-                  maxWidth: "calc(100vw - 260px)",
-                  scrollbarWidth: "none",
+                data={scopedMaps.map((m) => ({
+                  value: m.slug,
+                  label: m.title,
+                }))}
+                leftSection={<Layers size={13} color="#e03131" />}
+                comboboxProps={{ withinPortal: true, zIndex: 2000 }}
+                styles={{
+                  root: { minWidth: 190, maxWidth: 280 },
+                  input: {
+                    backgroundColor: "rgba(12, 14, 18, 0.92)",
+                    borderColor: "#262b36",
+                    color: "#ffffff",
+                    fontWeight: 700,
+                    fontSize: 12,
+                    letterSpacing: 0.6,
+                    textTransform: "uppercase",
+                    fontFamily: "'Oswald', 'Arial Narrow', sans-serif",
+                    height: 34,
+                    boxShadow: "0 4px 16px rgba(0,0,0,0.5)",
+                    backdropFilter: "blur(8px)",
+                  },
+                  dropdown: {
+                    backgroundColor: "#141722",
+                    borderColor: "#283042",
+                  },
+                  option: {
+                    color: "#e2e8f0",
+                    fontSize: 12,
+                    fontWeight: 600,
+                  },
                 }}
-              >
-                {availableMaps.map((m) => {
-                  const isSelected =
-                    (currentMapSlug || effectiveMapSlug) === m.slug;
-                  return (
-                    <UnstyledButton
-                      key={m.slug}
-                      onClick={() => {
-                        if (effectiveGameSlug) {
-                          saveLastOpenedMapSlug(effectiveGameSlug, m.slug);
-                        }
-                        onSelectMap?.(m.slug);
-                      }}
-                      style={{
-                        whiteSpace: "nowrap",
-                        padding: "5px 12px",
-                        borderRadius: 6,
-                        fontSize: 11.5,
-                        fontWeight: 700,
-                        letterSpacing: 0.6,
-                        textTransform: "uppercase",
-                        fontFamily: "'Oswald', 'Arial Narrow', sans-serif",
-                        backgroundColor: isSelected ? "#c92a2a" : "transparent",
-                        backgroundImage: isSelected
-                          ? "linear-gradient(135deg, #e03131 0%, #b91c1c 100%)"
-                          : "none",
-                        color: isSelected ? "#ffffff" : "#94a3b8",
-                        boxShadow: isSelected
-                          ? "0 2px 8px rgba(224, 49, 49, 0.4)"
-                          : "none",
-                        border: isSelected
-                          ? "1px solid rgba(255, 255, 255, 0.2)"
-                          : "1px solid transparent",
-                        transition: "all 0.15s ease",
-                      }}
-                      onMouseEnter={(e) => {
-                        if (!isSelected) {
-                          e.currentTarget.style.backgroundColor =
-                            "rgba(255, 255, 255, 0.08)";
-                          e.currentTarget.style.color = "#ffffff";
-                        }
-                      }}
-                      onMouseLeave={(e) => {
-                        if (!isSelected) {
-                          e.currentTarget.style.backgroundColor = "transparent";
-                          e.currentTarget.style.color = "#94a3b8";
-                        }
-                      }}
-                    >
-                      {m.title}
-                    </UnstyledButton>
-                  );
-                })}
-              </Box>
-            )}
+              />
+              );
+            })()}
           </Group>
 
           {/* When in overlay mode, let empty space in floating controls drag the window */}

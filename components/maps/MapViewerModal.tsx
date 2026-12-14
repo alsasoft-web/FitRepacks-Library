@@ -7,17 +7,13 @@ import { MapViewer } from "./MapViewer";
 import { MapData, MapItem, MapViewerModalProps } from "./types";
 import {
   loadMapsFromMapGenie,
-  getMapGenieGameBySlug,
-  fetchRawMapGenieMapFull,
-  fetchRawMapGenieHtml,
+  fetchMapDataFromAlsaBase,
   getLastOpenedMapSlug,
   saveLastOpenedMapSlug,
   resolveCanonicalMapGenieSlug,
 } from "../../lib/gameMaps";
 import {
   getOfflineMapData,
-  saveOfflineMapData,
-  fetchAndCacheOfflineAsset,
   isMapOfflineReady,
 } from "../../lib/offlineMapStore";
 import { openMapOverlay } from "../../lib/mapOverlay";
@@ -79,25 +75,28 @@ export function MapViewerModal({
       let hadOfflineData = false;
       let offlineCached: any = null;
 
-      // 1. Instant Offline Load (0 delay)
+      // 1. Instant Offline Load (only if explicitly downloaded for offline use)
       try {
-        offlineCached = await getOfflineMapData(cleanGameSlug, resolvedMapSlug);
-        if (!offlineCached && cleanGameSlug) {
-          offlineCached =
-            (await getOfflineMapData(cleanGameSlug, "default")) ||
-            (await getOfflineMapData(cleanGameSlug, "world")) ||
-            (await getOfflineMapData(cleanGameSlug, "empire-bay"));
-        }
-        if (offlineCached && isMounted) {
-          const hasLocations =
-            Array.isArray(offlineCached.locations) &&
-            offlineCached.locations.length > 0;
-          hadOfflineData = true;
-          setLoadedMapData(offlineCached);
-          if (hasLocations) {
-            setIsLoading(false);
-          } else {
-            setIsLoading(true);
+        const ready = await isMapOfflineReady(cleanGameSlug, resolvedMapSlug);
+        if (ready) {
+          offlineCached = await getOfflineMapData(cleanGameSlug, resolvedMapSlug);
+          if (!offlineCached && cleanGameSlug) {
+            offlineCached =
+              (await getOfflineMapData(cleanGameSlug, "default")) ||
+              (await getOfflineMapData(cleanGameSlug, "world")) ||
+              (await getOfflineMapData(cleanGameSlug, "empire-bay"));
+          }
+          if (offlineCached && isMounted) {
+            const hasLocations =
+              Array.isArray(offlineCached.locations) &&
+              offlineCached.locations.length > 0;
+            hadOfflineData = true;
+            setLoadedMapData(offlineCached);
+            if (hasLocations) {
+              setIsLoading(false);
+            } else {
+              setIsLoading(true);
+            }
           }
         }
       } catch (_) {}
@@ -107,55 +106,90 @@ export function MapViewerModal({
       }
 
       try {
-        // 2. Online fetch & catalog resolution in background
+        // 2. Online fetch from AlsaBase
         const allMaps = await loadMapsFromMapGenie();
-        const matched = allMaps.filter(
-          (m) =>
-            m.game_slug?.toLowerCase() === cleanGameSlug.toLowerCase() ||
-            m.slug?.toLowerCase() === cleanGameSlug.toLowerCase() ||
-            m.slug?.toLowerCase().startsWith(`${cleanGameSlug.toLowerCase()}--`)
-        );
+        const gLower = cleanGameSlug.toLowerCase();
+        const normKey = (v: string) =>
+          v
+            .toLowerCase()
+            .replace(/[’'`™®©:–—-]/g, " ")
+            .replace(/[^a-z0-9\s]/g, " ")
+            .replace(/\bgta\b/g, "grand theft auto")
+            .split(/\s+/)
+            .map((t) => ({ i: "1", ii: "2", iii: "3", iv: "4", v: "5", vi: "6", vii: "7", viii: "8", ix: "9", x: "10" }[t] || t))
+            .join(" ")
+            .replace(/^the\s+/, "")
+            .trim();
+        const targetNorm = normKey(gameTitle || cleanGameSlug);
+        const matched = allMaps.filter((m) => {
+          const mgSlug = (m.game_slug || "").toLowerCase();
+          const mSlug = (m.slug || "").toLowerCase();
+          if (
+            mgSlug === gLower ||
+            mSlug === gLower ||
+            mSlug.startsWith(`${gLower}--`) ||
+            mSlug.startsWith(`wand--${gLower}--`)
+          ) {
+            return true;
+          }
+          if (targetNorm && normKey(m.game_title || m.game_slug || "") === targetNorm) {
+            return true;
+          }
+          return false;
+        });
 
-        const gameData = getMapGenieGameBySlug(cleanGameSlug);
+        if (matched.length === 0 && !hadOfflineData) {
+          throw new Error(`No maps found in AlsaBase for '${cleanGameSlug}'.`);
+        }
 
-        if (matched.length > 0 && isMounted) {
-          const mapItemsMap = new Map<string, MapItem>();
-          matched.forEach((item) => {
-            const s = item.map_slug || (item.slug ? item.slug.replace(`${cleanGameSlug}--`, "") : "");
-            if (s) {
-              const cleanTitle =
-                item.title?.replace(new RegExp(`^${item.game_title || ""}\\s*-\\s*`, "i"), "") || s;
-              mapItemsMap.set(s, {
-                id: item.id,
-                title: cleanTitle,
-                slug: s,
-                url: `https://mapgenie.io/${cleanGameSlug}/maps/${s}`,
-                web_url: `https://mapgenie.io/${cleanGameSlug}/maps/${s}`,
-                locations_count: item.locations_count,
-              });
-            }
+        // Sort so Version 1 (MapGenie) comes before Version 2 (Wand)
+        const sortedMatched = [...matched].sort((a, b) => {
+          const sa = a.source === "wand" ? 1 : 0;
+          const sb = b.source === "wand" ? 1 : 0;
+          if (sa !== sb) {return sa - sb;}
+          return (a.title || "").localeCompare(b.title || "");
+        });
+
+        if (sortedMatched.length > 0 && isMounted) {
+          const items: MapItem[] = sortedMatched.map((item) => {
+            const rawSub =
+              item.map_slug ||
+              (item.slug ? item.slug.replace(/^wand--/, "").replace(`${gLower}--`, "") : "default");
+            const cleanTitle =
+              item.title?.replace(new RegExp(`^${(item.game_title || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*-\\s*`, "i"), "") ||
+              rawSub;
+            return {
+              id: item.ab_id || item.id,
+              title: cleanTitle,
+              slug: item.slug,
+              source: item.source === "wand" ? "wand" : "mapgenie",
+              url: item.url,
+              web_url: item.web_url || item.url,
+              locations_count: item.locations_count,
+            };
           });
+          setAvailableMaps(items);
 
-          if (mapItemsMap.size > 0) {
-            const items = Array.from(mapItemsMap.values());
-            setAvailableMaps(items);
-            const isCurrentSlugValid = items.some(
-              (i) => i.slug.toLowerCase() === resolvedMapSlug.toLowerCase(),
-            );
-            if (!isCurrentSlugValid || resolvedMapSlug === "default") {
-              const savedLast = getLastOpenedMapSlug(cleanGameSlug);
-              if (
-                savedLast &&
-                items.some((i) => i.slug.toLowerCase() === savedLast.toLowerCase())
-              ) {
-                resolvedMapSlug = savedLast;
-              } else if (items.length > 0 && items[0].slug) {
-                resolvedMapSlug = items[0].slug;
-              }
-              if (resolvedMapSlug !== activeMapSlug) {
-                setActiveMapSlug(resolvedMapSlug);
-              }
+          const exactMatch = sortedMatched.find(
+            (m) =>
+              m.slug.toLowerCase() === resolvedMapSlug.toLowerCase() ||
+              m.map_slug?.toLowerCase() === resolvedMapSlug.toLowerCase(),
+          );
+          if (!exactMatch || resolvedMapSlug === "default") {
+            const savedLast = getLastOpenedMapSlug(cleanGameSlug);
+            const savedItem =
+              savedLast &&
+              sortedMatched.find(
+                (m) =>
+                  m.slug.toLowerCase() === savedLast.toLowerCase() ||
+                  m.map_slug?.toLowerCase() === savedLast.toLowerCase(),
+              );
+            resolvedMapSlug = savedItem ? savedItem.slug : sortedMatched[0].slug;
+            if (resolvedMapSlug !== activeMapSlug) {
+              setActiveMapSlug(resolvedMapSlug);
             }
+          } else if (exactMatch.slug !== resolvedMapSlug) {
+            resolvedMapSlug = exactMatch.slug;
           }
         }
 
@@ -164,281 +198,47 @@ export function MapViewerModal({
           saveLastOpenedMapSlug(cleanGameSlug, targetMapSlug);
         }
 
-        // Identify Map ID
         const currentMapItem =
-          matched.find((m) => m.map_slug?.toLowerCase() === targetMapSlug.toLowerCase()) || matched[0];
+          sortedMatched.find(
+            (m) =>
+              m.slug.toLowerCase() === targetMapSlug.toLowerCase() ||
+              m.map_slug?.toLowerCase() === targetMapSlug.toLowerCase(),
+          ) || sortedMatched[0];
 
-        let targetMapId = currentMapItem?.id;
-        if (!targetMapId && gameData?.maps && gameData.maps.length > 0) {
-          const foundInGame =
-            gameData.maps.find((m) => m.slug.toLowerCase() === targetMapSlug.toLowerCase()) ||
-            gameData.maps[0];
-          if (foundInGame) {
-            targetMapId = String(foundInGame.id);
-          }
-        }
-
-        if (!targetMapId && !hadOfflineData) {
-          throw new Error(`Map '${targetMapSlug}' for game '${cleanGameSlug}' not found.`);
-        }
-
-        // Fetch full map dataset and HTML
-        let rawData: any = null;
-        let mapHtml = "";
-        if (targetMapId) {
-          [rawData, mapHtml] = await Promise.all([
-            fetchRawMapGenieMapFull(targetMapId).catch(() => null),
-            fetchRawMapGenieHtml(cleanGameSlug, targetMapSlug).catch(() => ""),
-          ]);
-        }
-
-        let htmlMapData: any = null;
-        if (mapHtml) {
-          const mapDataMatch =
-            mapHtml.match(/window\.mapData\s*=\s*(\{[\s\S]*?\});(?:\s*window\.|\s*<\/script>)/) ||
-            mapHtml.match(/window\.mapData\s*=\s*(\{[\s\S]*?\});/);
-          if (mapDataMatch) {
-            try {
-              htmlMapData = JSON.parse(mapDataMatch[1]);
-            } catch (_) {}
-          }
-        }
-
-        if (!rawData) {
-          rawData = htmlMapData || (await getOfflineMapData(cleanGameSlug, targetMapSlug));
-        }
+        const recordId = currentMapItem?.ab_id || currentMapItem?.id || "";
+        const rawData = await fetchMapDataFromAlsaBase(recordId).catch(() => null);
 
         if (!rawData && !hadOfflineData) {
           throw new Error(
-            `Failed to load map data for '${cleanGameSlug}'. Please check internet connection or download map for offline use.`
+            `Failed to load map data for '${cleanGameSlug}' from AlsaBase.`,
           );
         }
-
         if (!isMounted || !rawData) {return;}
 
-        // Extract sprite coordinates & dimensions from HTML
-        let extractedSpritePositions: Record<string, any> = {};
-        let extractedMarkerUrl = "";
-        let extractedMarkerWidth: number | undefined;
-        let extractedMarkerHeight: number | undefined;
-
-        if (mapHtml) {
-          const spriteMatch =
-            mapHtml.match(/const\s+MARKER_SPRITE_POSITIONS(?:_V\d+)?\s*=\s*(\{[\s\S]*?\});/) ||
-            mapHtml.match(/MARKER_SPRITE_POSITIONS(?:_V\d+)?\s*=\s*(\{[\s\S]*?\});/);
-          if (spriteMatch) {
-            try {
-              extractedSpritePositions = JSON.parse(spriteMatch[1]);
-            } catch (_) {}
-          }
-
-          const urlMatch =
-            mapHtml.match(/const\s+MARKER_IMAGES_URL\s*=\s*['"]([^'"]+)['"]/) ||
-            mapHtml.match(/MARKER_IMAGES_URL\s*=\s*['"]([^'"]+)['"]/);
-          if (urlMatch) {
-            extractedMarkerUrl = urlMatch[1];
-          }
-
-          const wMatch =
-            mapHtml.match(/const\s+MARKER_IMAGES_WIDTH\s*=\s*(\d+)/) ||
-            mapHtml.match(/MARKER_IMAGES_WIDTH\s*=\s*(\d+)/);
-          if (wMatch) {
-            extractedMarkerWidth = parseInt(wMatch[1], 10);
-          }
-
-          const hMatch =
-            mapHtml.match(/const\s+MARKER_IMAGES_HEIGHT\s*=\s*(\d+)/) ||
-            mapHtml.match(/MARKER_IMAGES_HEIGHT\s*=\s*(\d+)/);
-          if (hMatch) {
-            extractedMarkerHeight = parseInt(hMatch[1], 10);
-          }
-        }
-
-        // Retain cached sprite positions if offline/html extraction didn't yield them
-        if (
-          Object.keys(extractedSpritePositions).length === 0 &&
-          offlineCached?.mapConfig?.markerSpritePositions
-        ) {
-          extractedSpritePositions = offlineCached.mapConfig.markerSpritePositions;
-          extractedMarkerUrl = extractedMarkerUrl || offlineCached.mapConfig.markerImagesUrl || "";
-          extractedMarkerWidth = extractedMarkerWidth || offlineCached.mapConfig.markerImagesWidth;
-          extractedMarkerHeight = extractedMarkerHeight || offlineCached.mapConfig.markerImagesHeight;
-        }
-
-        const rawMap = rawData.map || htmlMapData?.map || rawData;
-        const groups = Array.isArray(rawData.groups)
-          ? rawData.groups
-          : Array.isArray(htmlMapData?.groups)
-            ? htmlMapData.groups
-            : [];
-
-        // Categories
-        const categories: any[] = [];
-        const rawCategories =
-          (Array.isArray(rawData?.categories) && rawData.categories.length > 0)
-            ? rawData.categories
-            : (Array.isArray(htmlMapData?.categories) && htmlMapData.categories.length > 0)
-              ? htmlMapData.categories
-              : null;
-
-        if (rawCategories) {
-          categories.push(...rawCategories);
-        } else if (htmlMapData?.categories && typeof htmlMapData.categories === "object") {
-          categories.push(...Object.values(htmlMapData.categories));
+        const groups = Array.isArray(rawData.groups) ? rawData.groups : [];
+        let categories: any[] = [];
+        if (Array.isArray(rawData.categories) && rawData.categories.length > 0) {
+          categories = rawData.categories;
+        } else if (rawData.categories && typeof rawData.categories === "object") {
+          categories = Object.values(rawData.categories);
         } else if (groups.length > 0) {
           for (const g of groups) {
-            if (Array.isArray(g.categories)) {
-              for (const c of g.categories) {
-                categories.push({ ...c, group_id: c.group_id || g.id });
-              }
+            for (const c of g.categories || []) {
+              categories.push({ ...c, group_id: c.group_id || g.id, color: c.color || g.color });
             }
           }
         }
-
-        // Locations
-        const locations: any[] = [];
-        if (Array.isArray(rawData?.locations) && rawData.locations.length > 0) {
-          locations.push(...rawData.locations);
-        } else if (Array.isArray(htmlMapData?.locations) && htmlMapData.locations.length > 0) {
-          locations.push(...htmlMapData.locations);
-        } else if (categories.length > 0) {
-          for (const cat of categories) {
-            if (Array.isArray(cat.locations)) {
-              for (const loc of cat.locations) {
-                locations.push({ ...loc, category_id: loc.category_id || cat.id });
-              }
-            }
-          }
-        }
-
-        const tileSets =
-          htmlMapData?.mapConfig?.tile_sets ||
-          htmlMapData?.tile_sets ||
-          rawData.config?.tile_sets ||
-          rawMap.config?.tile_sets ||
-          rawMap.tile_sets ||
-          rawData.tile_sets ||
-          [];
-        const primaryTileSet = tileSets[0] || {};
-        const tilePath = primaryTileSet.path || `${cleanGameSlug}/${targetMapSlug}/default-v3`;
-        const tileExt = primaryTileSet.extension || "jpg";
-        const tilePattern = primaryTileSet.pattern
-          ? primaryTileSet.pattern.startsWith("http")
-            ? primaryTileSet.pattern
-            : `https://tiles.mapgenie.io/games/${primaryTileSet.pattern}`
-          : undefined;
-
-        const resolvedGame = rawData.game || htmlMapData?.game || gameData || {};
-        const gameConfig = resolvedGame.config || {};
-
-        const startLat =
-          htmlMapData?.mapConfig?.start_lat ??
-          rawData.config?.start_lat ??
-          rawMap.initial_latitude ??
-          0;
-        const startLng =
-          htmlMapData?.mapConfig?.start_lng ??
-          rawData.config?.start_lng ??
-          rawMap.initial_longitude ??
-          0;
-        const initialZoom =
-          htmlMapData?.mapConfig?.initial_zoom ??
-          rawData.config?.initial_zoom ??
-          rawMap.initial_zoom ??
-          10;
-
-        const mapConfig = {
-          id: targetMapId || rawData.mapConfig?.id || "0",
-          title: rawMap.title || currentMapItem?.title || targetMapSlug,
-          gameTitle: resolvedGame.title || gameTitle || cleanGameSlug,
-          slug: targetMapSlug,
-          tile_sets: tileSets,
-          tilePattern,
-          initial_zoom: initialZoom,
-          min_zoom: primaryTileSet.min_zoom ?? rawMap.min_zoom ?? 1,
-          max_zoom: primaryTileSet.tiles_max_zoom ?? primaryTileSet.max_zoom ?? rawMap.max_zoom ?? 16,
-          start_lat: startLat,
-          start_lng: startLng,
-          center: [startLat, startLng] as [number, number],
-          markerSpritePositions:
-            Object.keys(extractedSpritePositions).length > 0 ? extractedSpritePositions : undefined,
-          markerImagesUrl:
-            extractedMarkerUrl ||
-            (gameConfig.marker_sprite_url
-              ? gameConfig.marker_sprite_url.startsWith("http")
-                ? gameConfig.marker_sprite_url
-                : `https://cdn.mapgenie.io${gameConfig.marker_sprite_url}`
-              : `https://cdn.mapgenie.io/images/games/${cleanGameSlug}/markers@2x.png`),
-          markerImagesWidth: extractedMarkerWidth,
-          markerImagesHeight: extractedMarkerHeight,
-          iconsCssUrl: `https://cdn.mapgenie.io/css/themes/icons/${cleanGameSlug}-icons.css`,
-          icomoonUrl: `https://cdn.mapgenie.io/fonts/${cleanGameSlug}/icons/icomoon.woff`,
-          mgIconsUrl: `https://cdn.mapgenie.io/fonts/${cleanGameSlug}/icons/icomoon.ttf`,
-        };
 
         const finalMapData: MapData = {
-          game: {
-            id: resolvedGame.id,
-            title: resolvedGame.title || gameTitle || cleanGameSlug,
-            slug: cleanGameSlug,
-            config: gameConfig,
-          },
-          map: {
-            id: targetMapId || rawData.map?.id || "0",
-            title: rawMap.title || currentMapItem?.title || targetMapSlug,
-            slug: targetMapSlug,
-            start_lat: startLat,
-            start_lng: startLng,
-            tile_sets: tileSets,
-            config: mapConfig,
-          },
-          categories,
+          ...rawData,
           groups,
-          locations,
-          mapConfig,
-          regions: rawData.regions || [],
+          categories,
+          locations: Array.isArray(rawData.locations) ? rawData.locations : [],
+          mapConfig: {
+            ...(rawData.mapConfig || {}),
+            gameTitle: rawData.mapConfig?.gameTitle || rawData.game?.title || gameTitle || cleanGameSlug,
+          },
         };
-
-        // Only pre-cache map.json if the map has not been downloaded for offline use yet.
-        // If the user already downloaded the map, preserve the offline snapshot until they choose to update.
-        isMapOfflineReady(cleanGameSlug, targetMapSlug).then(async (ready) => {
-          if (!ready) {
-            saveOfflineMapData(cleanGameSlug, targetMapSlug, finalMapData).catch(() => {});
-          } else {
-            // Auto-repair offline maps that were previously saved with 0 locations
-            const localData = await getOfflineMapData(cleanGameSlug, targetMapSlug);
-            const localLocsCount = Array.isArray(localData?.locations) ? localData.locations.length : 0;
-            const finalLocs = finalMapData.locations || [];
-            if (localLocsCount === 0 && finalLocs.length > 0) {
-              const repairedData = {
-                ...localData,
-                locations: finalLocs,
-                categories: (finalMapData.categories && finalMapData.categories.length > 0) ? finalMapData.categories : localData.categories,
-                groups: (finalMapData.groups && finalMapData.groups.length > 0) ? finalMapData.groups : localData.groups,
-                regions: (finalMapData.regions && finalMapData.regions.length > 0) ? finalMapData.regions : localData.regions,
-                mapConfig: {
-                  ...(localData.mapConfig || {}),
-                  ...(finalMapData.mapConfig || {}),
-                },
-              };
-              saveOfflineMapData(cleanGameSlug, targetMapSlug, repairedData).catch(() => {});
-            }
-          }
-        });
-
-        // Pre-cache fonts, CSS, and sprite sheet in the background
-        if (mapConfig.markerImagesUrl) {
-          fetchAndCacheOfflineAsset(`sprite_${cleanGameSlug}`, mapConfig.markerImagesUrl).catch(() => {});
-        }
-        if (mapConfig.iconsCssUrl) {
-          fetchAndCacheOfflineAsset(`css_theme_${cleanGameSlug}`, mapConfig.iconsCssUrl).catch(() => {});
-        }
-        if (mapConfig.icomoonUrl) {
-          fetchAndCacheOfflineAsset(`font_icomoon_${cleanGameSlug}`, mapConfig.icomoonUrl).catch(() => {});
-        }
-        if (mapConfig.mgIconsUrl) {
-          fetchAndCacheOfflineAsset(`font_mg_icons_${cleanGameSlug}`, mapConfig.mgIconsUrl).catch(() => {});
-        }
 
         if (isMounted) {
           setLoadedMapData(finalMapData);
@@ -587,6 +387,12 @@ export function MapViewerModal({
               maxZoom,
             });
             onClose();
+          }}
+          onOpenAllMaps={() => {
+            onClose();
+            if (typeof window !== "undefined") {
+              window.dispatchEvent(new CustomEvent("fitrepacks-open-all-maps"));
+            }
           }}
           onClose={onClose}
           style={{ height: "100%", width: "100%" }}

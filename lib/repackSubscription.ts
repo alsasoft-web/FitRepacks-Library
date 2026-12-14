@@ -14,9 +14,9 @@ import {
   requestNotificationPermission,
 } from "./notification";
 import { Game } from "./types";
+import { evaluateGameUpdateStatus } from "./gameLinker";
 import {
   detectGameExeLastModified,
-  isGameUpToDateByDate,
 } from "./versionDetector";
 
 let isSubscribed = false;
@@ -474,50 +474,44 @@ async function handleRepackEvent(
     if (cleanUrl) {matchedLibraryGame.repackUrl = cleanUrl;}
     if (record.repack_size) {matchedLibraryGame.repackSize = record.repack_size;}
 
+    const resolvedVersion =
+      (typeof record.current_version === "string" && record.current_version.trim()) ||
+      version;
+
     if (source === "fitgirl") {
       if (cleanUrl) {matchedLibraryGame.linkedFitgirlUrl = cleanUrl;}
       if (record.post_date)
         {matchedLibraryGame.fitgirlUploadDate = record.post_date;}
-      if (version) {matchedLibraryGame.fitgirlVersion = version;}
+      if (resolvedVersion) {matchedLibraryGame.fitgirlVersion = resolvedVersion;}
     } else if (source === "steamrip") {
       if (cleanUrl) {matchedLibraryGame.linkedSteamripUrl = cleanUrl;}
       if (record.post_date)
         {matchedLibraryGame.steamripUploadDate = record.post_date;}
-      if (version) {matchedLibraryGame.steamripVersion = version;}
+      if (resolvedVersion) {matchedLibraryGame.steamripVersion = resolvedVersion;}
     }
 
-    // Check if game is already installed and whether this repack is genuinely newer by date
-    let isRealUpdate = false;
-    if (matchedLibraryGame.exePath && record.post_date) {
-      const lastMod = matchedLibraryGame.installedLastModified
-        ? new Date(matchedLibraryGame.installedLastModified)
-        : await detectGameExeLastModified(matchedLibraryGame.exePath);
+    if (record.steam_id && !matchedLibraryGame.steamId) {
+      matchedLibraryGame.steamId = Number(record.steam_id) || undefined;
+    }
+    if (record.release_type && !matchedLibraryGame.releaseType) {
+      matchedLibraryGame.releaseType = record.release_type;
+    }
+    if (record.is_hypervisor && !matchedLibraryGame.isHypervisor) {
+      matchedLibraryGame.isHypervisor = true;
+    }
 
+    // Ensure installedLastModified is populated when exePath exists
+    if (matchedLibraryGame.exePath && !matchedLibraryGame.installedLastModified) {
+      const lastMod = await detectGameExeLastModified(matchedLibraryGame.exePath);
       if (lastMod) {
-        if (!matchedLibraryGame.installedLastModified) {
-          matchedLibraryGame.installedLastModified = lastMod.toISOString();
-        }
-        // If repack post date is newer than game exe last modified date by MORE than 10 days, it is a real update
-        if (!isGameUpToDateByDate(lastMod, record.post_date, 10)) {
-          isRealUpdate = true;
-        }
+        matchedLibraryGame.installedLastModified = lastMod.toISOString();
       }
     }
 
-    if (isRealUpdate) {
-      matchedLibraryGame.hasUpdate = true;
-      matchedLibraryGame.updateInfo = {
-        hasUpdate: true,
-        version: version,
-        source: source,
-        postTitle: title,
-        date: record.post_date || new Date().toISOString(),
-        url: cleanUrl || record.url,
-      };
-    } else {
-      matchedLibraryGame.hasUpdate = false;
-      matchedLibraryGame.updateInfo = undefined;
-    }
+    const evaluated = evaluateGameUpdateStatus(matchedLibraryGame);
+    matchedLibraryGame.hasUpdate = evaluated.hasUpdate;
+    matchedLibraryGame.updateInfo = evaluated.updateInfo;
+    const isRealUpdate = Boolean(evaluated.hasUpdate);
 
     updateGameInStorage(matchedLibraryGame);
 
@@ -570,14 +564,14 @@ async function handleRepackEvent(
     }
   }
 
-  // 6. De-duplicate identical releases across create/update events & restarts
-  const dedupeKey = `${source}_${record.id || record.repack_id}_${getReleaseSignature(record)}`;
+    // 6. De-duplicate identical releases across create/update events & restarts
+  const dedupeKey = `${source}_${record.slug || record.id || record.repack_id}_${getReleaseSignature(record)}`;
   if (isDuplicate(dedupeKey)) {
     return;
   }
 
   // 7. Skip if release signature is unchanged (for updates)
-  const gameKey = `${source}_${record.id || record.repack_id}`;
+  const gameKey = `${source}_${record.slug || record.id || record.repack_id}`;
   if (
     e.action === "update" &&
     !isGameReleaseUpdate(record, gameKey, e.action)
@@ -586,13 +580,26 @@ async function handleRepackEvent(
   }
 
   // 8. Add to batch queue and schedule flush
+  const coverUrl =
+    typeof record.images === "object" && record.images?.cover_url
+      ? record.images.cover_url
+      : typeof record.images === "string"
+        ? (() => {
+            try {
+              return JSON.parse(record.images)?.cover_url || "";
+            } catch {
+              return "";
+            }
+          })()
+        : record.cover_url;
+
   pendingBatch.push({
     action: e.action as "create" | "update",
     title,
     source,
     repackSize: record.repack_size,
     originalSize: record.original_size,
-    coverUrl: record.cover_url,
+    coverUrl,
   });
 
   const now = Date.now();
@@ -639,7 +646,7 @@ export async function checkAndNotifyNewReleases(): Promise<void> {
 
       if (!storedLastChecked) {
         // Anchor to latest repack date to prevent retroactive notification spam on first run
-        const latest = await ab.collection("repacks").getList(1, 1, {
+        const latest = await ab.collection("fitgirl_posts").getList(1, 1, {
           sort: "-post_date",
           requestKey: null,
           autoCancel: false,
@@ -653,7 +660,7 @@ export async function checkAndNotifyNewReleases(): Promise<void> {
         const markTime = new Date(storedLastChecked).getTime();
         if (!isNaN(markTime)) {
           const isoDate = new Date(markTime).toISOString().replace("T", " ").slice(0, 19);
-          const newer = await ab.collection("repacks").getList(1, 25, {
+          const newer = await ab.collection("fitgirl_posts").getList(1, 25, {
             filter: `post_date > "${isoDate}"`,
             sort: "+post_date",
             requestKey: null,
@@ -735,9 +742,9 @@ export async function initRepackSubscription(): Promise<() => void> {
   subscribePromise = (async () => {
     try {
       // Clean up any existing listeners first
-      await ab.collection("repacks").unsubscribe().catch(() => {});
+      await ab.collection("fitgirl_posts").unsubscribe().catch(() => {});
       await ab.collection("steamrip").unsubscribe().catch(() => {});
-      await ab.realtime.unsubscribe("repacks").catch(() => {});
+      await ab.realtime.unsubscribe("fitgirl_posts").catch(() => {});
       await ab.realtime.unsubscribe("steamrip").catch(() => {});
 
       // Proactively request notification permission on startup if notifications are enabled
@@ -745,9 +752,9 @@ export async function initRepackSubscription(): Promise<() => void> {
         requestNotificationPermission().catch(() => {});
       }
 
-      // In AlsaBase SDK, passing callback as first argument subscribes to collection topic directly ("repacks")
+      // In AlsaBase SDK, passing callback as first argument subscribes to collection topic directly ("fitgirl_posts")
       await ab
-        .collection("repacks")
+        .collection("fitgirl_posts")
         .subscribe((e) => handleRepackEvent(e, "fitgirl"))
         .catch(() => {});
 
@@ -758,7 +765,7 @@ export async function initRepackSubscription(): Promise<() => void> {
 
       // Also subscribe directly to realtime topics to ensure full coverage
       await ab.realtime
-        .subscribe("repacks", (e) => handleRepackEvent(e, "fitgirl"))
+        .subscribe("fitgirl_posts", (e) => handleRepackEvent(e, "fitgirl"))
         .catch(() => {});
       await ab.realtime
         .subscribe("steamrip", (e) => handleRepackEvent(e, "steamrip"))
@@ -809,9 +816,9 @@ export async function unsubscribeRepackSubscription(): Promise<void> {
       pollingTimer = null;
     }
 
-    await ab.collection("repacks").unsubscribe().catch(() => {});
+    await ab.collection("fitgirl_posts").unsubscribe().catch(() => {});
     await ab.collection("steamrip").unsubscribe().catch(() => {});
-    await ab.realtime.unsubscribe("repacks").catch(() => {});
+    await ab.realtime.unsubscribe("fitgirl_posts").catch(() => {});
     await ab.realtime.unsubscribe("steamrip").catch(() => {});
 
     isSubscribed = false;

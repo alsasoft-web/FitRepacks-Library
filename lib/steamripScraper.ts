@@ -1,10 +1,17 @@
 import { isMediaOrBadDownloadUrl } from "./urlFilters";
-import { RepackPost, RepackMirrorGroup } from "./repackTypes";
-import { saveSteamRipPosts, getSteamRipExistingIds } from "./db";
+import { RepackPost, RepackMirrorGroup, SteamAchievement } from "./repackTypes";
+import { saveSteamRipPosts, getSteamRipExistingMap } from "./db";
+import { invoke } from "@tauri-apps/api/core";
 
-const WP_API_URL = "https://steamrip.com/wp-json/wp/v2/posts";
+const STEAMRIP_BASE_URL = "https://steamrip.com";
+const STEAMRIP_LIST_URL = `${STEAMRIP_BASE_URL}/games-list-page/`;
+const WP_API_URL = `${STEAMRIP_BASE_URL}/wp-json/wp/v2/posts`;
 const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+const IGDB_CLIENT_ID = process.env.NEXT_PUBLIC_IGDB_CLIENT_ID || "";
+const IGDB_CLIENT_SECRET = process.env.NEXT_PUBLIC_IGDB_CLIENT_SECRET || "";
+const STEAM_API_KEY = process.env.NEXT_PUBLIC_STEAM_API_KEY || "";
 
 export interface SteamRipScrapeProgress {
   isRunning: boolean;
@@ -61,11 +68,11 @@ function updateScrapeState(patch: Partial<SteamRipScrapeProgress>) {
   }
 }
 
-function cleanText(html: string): string {
-  if (!html) {return "";}
-  return html
-    .replace(/<\/?[^>]+(>|$)/g, "")
-    .trim()
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function decodeEntities(str: string): string {
+  if (!str) return "";
+  return str
     .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(Number(dec)))
     .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) =>
       String.fromCharCode(parseInt(hex, 16)),
@@ -77,48 +84,204 @@ function cleanText(html: string): string {
     .replace(/&gt;/g, ">")
     .replace(/&apos;/g, "'")
     .replace(/&#8211;/g, "\u2013")
+    .replace(/&#8212;/g, "\u2014")
     .replace(/&#8217;/g, "'")
+    .replace(/&#8216;/g, "'")
     .replace(/&#8220;/g, '"')
     .replace(/&#8221;/g, '"');
 }
 
+function cleanText(html: string): string {
+  if (!html) return "";
+  const stripped = html
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(?:p|li|div|h[1-6])>/gi, "\n")
+    .replace(/<\/?[^>]+(>|$)/g, "")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return decodeEntities(stripped);
+}
+
 function normalizeUrl(u: string): string {
-  if (!u) {return "";}
+  if (!u) return "";
   let clean = u.toLowerCase().trim();
   clean = clean.replace(/^https?:\/\//, "https://");
-  if (!clean.endsWith("/")) {clean += "/";}
+  if (!clean.endsWith("/")) clean += "/";
   return clean;
+}
+
+function extractWpSlugFromUrl(url: string): string {
+  if (!url) return "";
+  try {
+    const u = new URL(url, STEAMRIP_BASE_URL);
+    return u.pathname.replace(/^\/+|\/+$/g, "").toLowerCase();
+  } catch {
+    return url
+      .replace(/^https?:\/\/[^/]+/i, "")
+      .replace(/[?#].*$/, "")
+      .replace(/^\/+|\/+$/g, "")
+      .toLowerCase();
+  }
+}
+
+function cleanSteamRipSlug(wpSlug: string): string {
+  return String(wpSlug || "")
+    .replace(/-free-download(?:-[a-z0-9]+)?$/i, "")
+    .replace(/-free-download/gi, "")
+    .replace(/^-+|-+$/g, "")
+    .toLowerCase();
+}
+
+function cleanSteamRipTitle(rawTitle: string): string {
+  return String(rawTitle || "")
+    .replace(/\s*\bfree\s+download\b\s*/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractVersionFromTitle(title: string, fallback = ""): string {
+  if (fallback) return fallback;
+  if (!title) return "";
+  const m =
+    title.match(/\((v\d+(?:\.\d+)+[^)]*)\)/i) ||
+    title.match(/\b(v\d+(?:\.\d+)+(?:[a-z0-9._-]*)?)\b/i) ||
+    title.match(/\b(Build\s*#?\s*\d+(?:\.\d+)?)\b/i);
+  return m ? m[1].trim() : "";
+}
+
+async function httpFetch(url: string, init?: RequestInit): Promise<Response> {
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    try {
+      const { fetch: tauriFetch } = await import("@tauri-apps/plugin-http");
+      return await tauriFetch(url, init);
+    } catch (_) {}
+  }
+  return await fetch(url, init);
+}
+
+async function fetchText(url: string): Promise<string> {
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    try {
+      const payload = await invoke<{ status: number; body: string }>(
+        "fetch_http_url",
+        {
+          url,
+          headers: {
+            "User-Agent": USER_AGENT,
+            Accept: "application/json, text/html, */*",
+            "Accept-Language": "en-US,en;q=0.9",
+          },
+        },
+      );
+      if (payload && payload.status >= 200 && payload.status < 300 && payload.body) {
+        return payload.body;
+      }
+    } catch (_) {}
+  }
+
+  const res = await httpFetch(url, {
+    headers: {
+      "User-Agent": USER_AGENT,
+      Accept: "application/json, text/html, */*",
+      "Accept-Language": "en-US,en;q=0.9",
+    },
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} for ${url}`);
+  }
+  return await res.text();
+}
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const worker = async () => {
+    while (!isScrapeCancellationRequested) {
+      const idx = nextIdx++;
+      if (idx >= items.length) break;
+      results[idx] = await fn(items[idx], idx);
+    }
+  };
+  const count = Math.min(concurrency, Math.max(items.length, 1));
+  await Promise.all(Array.from({ length: count }, worker));
+  return results;
+}
+
+function chunkArray<T>(arr: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < arr.length; i += size) {
+    chunks.push(arr.slice(i, i + size));
+  }
+  return chunks;
+}
+
+interface AzListEntry {
+  slug: string;
+  wpSlug: string;
+  title: string;
+  url: string;
+}
+
+async function fetchAllSteamRipGames(): Promise<AzListEntry[]> {
+  const html = await fetchText(STEAMRIP_LIST_URL);
+  const games: AzListEntry[] = [];
+  const seen = new Set<string>();
+
+  const itemRegex =
+    /<li[^>]*class=["'][^"']*az-list-item[^"']*["'][^>]*>\s*<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>\s*<\/li>/gi;
+
+  for (const m of html.matchAll(itemRegex)) {
+    const rawHref = decodeEntities(m[1]).trim();
+    const rawTitle = cleanText(m[2]).replace(/\s+/g, " ").trim();
+    const wpSlug = extractWpSlugFromUrl(rawHref);
+    if (!wpSlug || wpSlug.includes("/")) continue;
+
+    const slug = cleanSteamRipSlug(wpSlug);
+    const title = cleanSteamRipTitle(rawTitle);
+    if (!slug || !title || seen.has(slug)) continue;
+
+    seen.add(slug);
+    games.push({
+      slug,
+      wpSlug,
+      title,
+      url: `${STEAMRIP_BASE_URL}/${wpSlug}/`,
+    });
+  }
+
+  return games;
 }
 
 export function parseSteamRipGamePost(post: any): RepackPost | null {
   try {
-    if (!post || !post.link) {return null;}
+    if (!post || !post.link) return null;
 
     const gameUrl = post.link;
     const contentHtml = post.content?.rendered || "";
+    const title = cleanSteamRipTitle(cleanText(post.title?.rendered || ""));
+    if (!title) return null;
 
-    const rawTitle = cleanText(post.title?.rendered || "")
-      .replace(/\s*Free Download\s*/gi, " ")
-      .trim();
-
-    if (!rawTitle) {return null;}
-
-    const id =
-      post.slug ||
-      gameUrl.replace(/https?:\/\/steamrip\.com\//, "").replace(/\/$/, "");
+    const wpSlug =
+      post.slug || extractWpSlugFromUrl(gameUrl);
+    const slug = cleanSteamRipSlug(wpSlug);
 
     if (
-      !id ||
-      id === "games-list" ||
-      id === "games-list-page" ||
-      id === "steps-for-games" ||
-      id === "top-games" ||
-      id === "updated-games" ||
-      id === "about" ||
-      id === "faq" ||
-      id === "privacy" ||
-      id === "contact" ||
-      id === "dmca"
+      !slug ||
+      slug === "games-list" ||
+      slug === "games-list-page" ||
+      slug === "steps-for-games" ||
+      slug === "top-games" ||
+      slug === "updated-games" ||
+      slug === "about" ||
+      slug === "faq" ||
+      slug === "privacy" ||
+      slug === "contact" ||
+      slug === "dmca"
     ) {
       return null;
     }
@@ -126,52 +289,42 @@ export function parseSteamRipGamePost(post: any): RepackPost | null {
     let date = new Date().toISOString();
     if (post.date_gmt) {
       const parsed = new Date(`${post.date_gmt}Z`);
-      if (!isNaN(parsed.getTime())) {date = parsed.toISOString();}
+      if (!isNaN(parsed.getTime())) date = parsed.toISOString();
     } else if (post.date) {
       const parsed = new Date(post.date);
-      if (!isNaN(parsed.getTime())) {date = parsed.toISOString();}
+      if (!isNaN(parsed.getTime())) date = parsed.toISOString();
     }
 
     let coverUrl = "";
     if (
       post.yoast_head_json?.og_image &&
       Array.isArray(post.yoast_head_json.og_image) &&
-      post.yoast_head_json.og_image.length > 0
+      post.yoast_head_json.og_image[0]?.url
     ) {
-      coverUrl = post.yoast_head_json.og_image[0].url || "";
+      coverUrl = post.yoast_head_json.og_image[0].url;
     }
-
     if (!coverUrl) {
-      const featMatch = contentHtml.match(
-        /<figure[^>]*class="[^"]*single-featured-image[^"]*"[^>]*>[\s\S]*?<img[^>]+(?:src|data-src)=["']([^"']+)["']/i,
-      );
-      if (featMatch) {coverUrl = featMatch[1];}
-      else {
-        const entryImgMatch = contentHtml.match(
-          /<img[^>]+(?:src|data-src)=["']([^"']+)["']/i,
-        );
-        if (entryImgMatch) {coverUrl = entryImgMatch[1];}
-      }
+      const featMatch =
+        contentHtml.match(
+          /<figure[^>]*class="[^"]*single-featured-image[^"]*"[^>]*>[\s\S]*?<img[^>]+(?:src|data-src)=["']([^"']+)["']/i,
+        ) ||
+        contentHtml.match(/<img[^>]+(?:src|data-src)=["']([^"']+)["']/i);
+      if (featMatch) coverUrl = featMatch[1];
     }
-
-    if (coverUrl.startsWith("//")) {coverUrl = `https:${coverUrl}`;}
-    else if (coverUrl.startsWith("/"))
-      {coverUrl = `https://steamrip.com${coverUrl}`;}
+    if (coverUrl.startsWith("//")) coverUrl = `https:${coverUrl}`;
+    else if (coverUrl.startsWith("/")) coverUrl = `${STEAMRIP_BASE_URL}${coverUrl}`;
 
     const screenshots: string[] = [];
     const ssMatch = contentHtml.match(
-      /<h[234][^>]*>[\s\S]*?SCREENSHOTS[\s\S]*?<\/h[234]>([\s\S]*?)(?:<h[234]|\bSYSTEM REQUIREMENTS\b|\bGAME INFO\b|<p\s+style="text-align:\s*center"|$)/i,
+      /<h[234][^>]*>[\s\S]*?SCREENSHOTS[\s\S]*?<\/h[234]>([\s\S]*?)(?:<h[234]|\bSYSTEM REQUIREMENTS\b|\bGAME INFO\b|$)/i,
     );
-    const screenshotHtmlToScan = ssMatch ? ssMatch[1] : contentHtml;
-    const imgMatches = [
-      ...screenshotHtmlToScan.matchAll(
-        /(?:src|data-src|href)=["']([^"']+\.(?:jpg|png|jpeg|webp))(?:\?[^"']*)?["']/gi,
-      ),
-    ];
-    for (const im of imgMatches) {
+    const ssHtml = ssMatch ? ssMatch[1] : contentHtml;
+    for (const im of ssHtml.matchAll(
+      /(?:src|data-src|href)=["']([^"']+\.(?:jpg|png|jpeg|webp))(?:\?[^"']*)?["']/gi,
+    )) {
       let src = im[1];
-      if (src.startsWith("//")) {src = `https:${src}`;}
-      else if (src.startsWith("/")) {src = `https://steamrip.com${src}`;}
+      if (src.startsWith("//")) src = `https:${src}`;
+      else if (src.startsWith("/")) src = `${STEAMRIP_BASE_URL}${src}`;
       if (
         src &&
         src !== coverUrl &&
@@ -184,185 +337,127 @@ export function parseSteamRipGamePost(post: any): RepackPost | null {
       }
     }
 
+    const steamAppMatch =
+      contentHtml.match(/steam\/apps\/(\d+)\//i) ||
+      contentHtml.match(/store\.steampowered\.com\/app\/(\d+)/i);
+    const embeddedSteamId = steamAppMatch ? steamAppMatch[1] : undefined;
+
     const genres: string[] = [];
-    if (
-      post.yoast_head_json?.articleSection &&
-      Array.isArray(post.yoast_head_json.articleSection)
-    ) {
-      for (const section of post.yoast_head_json.articleSection) {
-        const cleaned = cleanText(section);
-        if (
-          cleaned &&
-          cleaned.toLowerCase() !== "uncategorized" &&
-          !genres.includes(cleaned) &&
-          isNaN(Number(cleaned))
-        ) {
-          genres.push(cleaned);
+    if (Array.isArray(post.yoast_head_json?.articleSection)) {
+      for (const sec of post.yoast_head_json.articleSection) {
+        const c = cleanText(sec);
+        if (c && c.toLowerCase() !== "uncategorized" && !genres.includes(c)) {
+          genres.push(c);
         }
       }
     }
 
-    const catMatches = [
-      ...contentHtml.matchAll(
-        /<a[^>]*class="[^"]*post-cat[^"]*"[^>]*>([\s\S]*?)<\/a>/gi,
-      ),
-    ];
-    for (const cm of catMatches) {
-      const catName = cleanText(cm[1]);
-      if (
-        catName &&
-        catName.toLowerCase() !== "uncategorized" &&
-        !genres.includes(catName) &&
-        isNaN(Number(catName))
-      ) {
-        genres.push(catName);
-      }
-    }
-
     let developer = "";
-    let platform = "";
-    let version = "";
     let releasedBy = "";
     let gameSize = "N/A";
+    let version = "";
 
-    const liItems = [...contentHtml.matchAll(/<li[^>]*>([\s\S]*?)<\/li>/gi)];
-    for (const li of liItems) {
+    for (const li of contentHtml.matchAll(/<li[^>]*>([\s\S]*?)<\/li>/gi)) {
       const text = cleanText(li[1]);
-      if (!text) {continue;}
+      if (!text) continue;
       if (/^Genre:/i.test(text)) {
-        const genreVal = text.replace(/^Genre:/i, "").trim();
-        genreVal.split(",").forEach((g) => {
-          const trimmedG = g.trim();
-          if (
-            trimmedG &&
-            trimmedG.toLowerCase() !== "uncategorized" &&
-            !genres.includes(trimmedG) &&
-            isNaN(Number(trimmedG))
-          ) {
-            genres.push(trimmedG);
-          }
-        });
+        text
+          .replace(/^Genre:/i, "")
+          .split(",")
+          .forEach((g) => {
+            const t = g.trim();
+            if (t && t.toLowerCase() !== "uncategorized" && !genres.includes(t)) {
+              genres.push(t);
+            }
+          });
       } else if (/^Developer:/i.test(text)) {
         developer = text.replace(/^Developer:/i, "").trim();
-      } else if (/^Platform:/i.test(text)) {
-        platform = text.replace(/^Platform:/i, "").trim();
-      } else if (/^Game Size:/i.test(text)) {
-        gameSize = text.replace(/^Game Size:/i, "").trim();
       } else if (/^Released By:/i.test(text)) {
         releasedBy = text.replace(/^Released By:/i, "").trim();
+      } else if (/^Game Size:/i.test(text)) {
+        gameSize = text.replace(/^Game Size:/i, "").trim();
       } else if (/^Version:/i.test(text)) {
         version = text.replace(/^Version:/i, "").trim();
       }
     }
 
-    if (gameSize === "N/A") {
-      const sizeMatch =
-        contentHtml.match(/<strong>Game Size:<\/strong>\s*([^<]+)/i) ||
-        contentHtml.match(/Game Size:<\/strong>\s*([^<]+)/i) ||
-        contentHtml.match(/Game Size:?\s*([\d.,]+\s*(?:GB|MB|TB))/i);
-      if (sizeMatch) {gameSize = cleanText(sizeMatch[1]);}
+    const companies = [developer, releasedBy].filter(Boolean).join(" / ") || "SteamRIP";
+
+    const gameFeatures: string[] = [];
+    const featBlockMatch = contentHtml.match(
+      /<div[^>]*>[\s\S]*?<ul>([\s\S]*?)<\/ul>[\s\S]*?<\/div>/i,
+    );
+    if (featBlockMatch) {
+      for (const li of featBlockMatch[1].matchAll(/<li[^>]*>([\s\S]*?)<\/li>/gi)) {
+        const feat = cleanText(li[1]).replace(/\s+/g, " ").trim();
+        if (feat) gameFeatures.push(feat);
+      }
     }
 
-    const companyParts = [developer, releasedBy].filter(Boolean).join(" / ");
-    const companies = companyParts ? `Developer: ${companyParts}` : "SteamRIP";
+    let systemRequirements: { minimum: string; recommended: string } | null = null;
+    const sysReqMatch = contentHtml.match(
+      /SYSTEM REQUIREMENTS[\s\S]*?<ul[^>]*>([\s\S]*?)<\/ul>/i,
+    );
+    if (sysReqMatch) {
+      const reqText = cleanText(sysReqMatch[1]);
+      if (reqText) systemRequirements = { minimum: reqText, recommended: "" };
+    }
 
-    const downloadLinks: Array<{ name: string; url: string; sourceUrl?: string }> = [];
-    const aRegex = /<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
-    let match;
-    while ((match = aRegex.exec(contentHtml)) !== null) {
-      let href = match[1];
-      if (href.startsWith("//")) {href = `https:${href}`;}
-      if (!href.startsWith("http")) {continue;}
-
-      if (isMediaOrBadDownloadUrl(href)) {
-        if (
-          (/\.(jpe?g|png|webp)(\?.*)?$/i.test(href) || href.includes("steamstatic.com")) &&
-          href !== coverUrl &&
-          !href.includes("site-logo") &&
-          !href.includes("avatar") &&
-          !href.includes("tie-") &&
-          !screenshots.includes(href)
-        ) {
-          screenshots.push(href);
-        }
-        continue;
-      }
+    const linksByHoster = new Map<string, RepackMirrorGroup["links"]>();
+    for (const am of contentHtml.matchAll(
+      /<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi,
+    )) {
+      let href = decodeEntities(am[1]).trim();
+      if (href.startsWith("//")) href = `https:${href}`;
+      if (!href.startsWith("http") || isMediaOrBadDownloadUrl(href)) continue;
 
       let providerName = "Mirror";
       try {
-        const parsedUrl = new URL(href);
-        const hostParts = parsedUrl.hostname.toLowerCase().split(".");
-        const rawHost =
-          hostParts.length > 1
-            ? hostParts[hostParts.length - 2]
-            : parsedUrl.hostname.toLowerCase();
-        if (rawHost === "bzzhr" || rawHost === "buzzheavier")
-          {providerName = "BuzzHeavier";}
-        else if (rawHost === "gofile") {providerName = "GoFile";}
-        else if (rawHost === "megadb" || rawHost === "mega")
-          {providerName = "MegaDB";}
-        else if (rawHost === "1fichier") {providerName = "1Fichier";}
-        else if (rawHost === "qiwi") {providerName = "Qiwi";}
-        else if (parsedUrl.hostname.toLowerCase().includes("fileditch"))
-          {providerName = "FileDitch";}
-        else if (rawHost === "datanodes") {providerName = "DataNodes";}
-        else if (rawHost === "pixeldrain") {providerName = "PixelDrain";}
-        else if (rawHost === "vikingfile") {providerName = "VikingFile";}
-        else if (rawHost === "krakenfiles") {providerName = "KrakenFiles";}
-        else if (rawHost === "rapidgator") {providerName = "Rapidgator";}
-        else if (rawHost === "ddownload") {providerName = "DDownload";}
-        else if (rawHost === "mediafire") {providerName = "MediaFire";}
-        else if (rawHost === "filecrypt") {providerName = "FileCrypt";}
-        else {providerName = rawHost.charAt(0).toUpperCase() + rawHost.slice(1);}
+        const u = new URL(href);
+        const host = u.hostname.toLowerCase();
+        if (host.includes("bzzhr") || host.includes("buzzheavier")) providerName = "BuzzHeavier";
+        else if (host.includes("gofile")) providerName = "GoFile";
+        else if (host.includes("megadb") || host.includes("mega.")) providerName = "MegaDB";
+        else if (host.includes("1fichier")) providerName = "1Fichier";
+        else if (host.includes("qiwi")) providerName = "Qiwi";
+        else if (host.includes("fileditch")) providerName = "FileDitch";
+        else if (host.includes("datanodes")) providerName = "DataNodes";
+        else if (host.includes("pixeldrain")) providerName = "PixelDrain";
+        else if (host.includes("vikingfile")) providerName = "VikingFile";
+        else if (host.includes("krakenfiles")) providerName = "KrakenFiles";
+        else if (host.includes("rapidgator")) providerName = "Rapidgator";
+        else if (host.includes("mediafire")) providerName = "MediaFire";
+        else if (host.includes("filecrypt")) providerName = "FileCrypt";
+        else {
+          const parts = host.split(".");
+          const raw = parts.length > 1 ? parts[parts.length - 2] : host;
+          providerName = raw.charAt(0).toUpperCase() + raw.slice(1);
+        }
       } catch (_) {}
 
-      if (!downloadLinks.some((l) => l.url === href)) {
-        downloadLinks.push({
-          name: providerName,
-          url: href,
-          sourceUrl: normalizeUrl(gameUrl),
-        });
+      const list = linksByHoster.get(providerName) || [];
+      if (!list.some((l) => l.url === href)) {
+        list.push({ name: providerName, url: href, sourceUrl: normalizeUrl(gameUrl) });
+        linksByHoster.set(providerName, list);
       }
     }
 
-    const mirrorGroups: RepackMirrorGroup[] = [];
-    if (downloadLinks.length > 0) {
-      mirrorGroups.push({
-        category: "Direct Download Links",
-        links: downloadLinks,
-      });
-    }
-
-    const pMatches = [...contentHtml.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)];
-    const paragraphs: string[] = [];
-    for (const pm of pMatches) {
-      const pText = cleanText(pm[1]);
-      if (
-        pText &&
-        !pText.includes("GOFILE") &&
-        !pText.includes("BZZHR") &&
-        !pText.includes("DOWNLOAD HERE") &&
-        !pText.includes("SCREENSHOTS")
-      ) {
-        paragraphs.push(pText);
-      }
-    }
-    let description = paragraphs.join("\n\n");
-    if (description.length > 1000)
-      {description = description.substring(0, 1000) + "...";}
+    const mirrorGroups: RepackMirrorGroup[] = Array.from(linksByHoster.entries()).map(
+      ([category, links]) => ({ category, links }),
+    );
 
     return {
-      id,
-      title: rawTitle,
+      id: slug,
+      title,
       url: normalizeUrl(gameUrl),
       coverUrl,
-      repackSize: gameSize,
-      originalSize: gameSize,
+      repackSize: gameSize || "N/A",
+      originalSize: gameSize || "N/A",
       genres,
       companies,
       languages: "English",
-      description,
-      screenshots: screenshots.slice(0, 15),
+      description: title,
+      screenshots: screenshots.slice(0, 20),
       videos: [],
       mirrorGroups,
       gameUpdates: [],
@@ -370,108 +465,248 @@ export function parseSteamRipGamePost(post: any): RepackPost | null {
       isRead: false,
       scrapedAt: new Date().toISOString(),
       source: "steamrip",
+      currentVersion: extractVersionFromTitle(title, version),
+      gameFeatures,
+      systemRequirements,
+      steamId: embeddedSteamId,
     };
-  } catch (err: any) {
-    console.error("Error parsing SteamRIP post:", err);
+  } catch {
     return null;
   }
 }
 
-async function fetchHttp(url: string): Promise<{ data: any; headers: Record<string, string> }> {
-  let rawText = "";
-  let headersMap: Record<string, string> = {};
-  let statusCode = 200;
+// ============================================================================
+// IGDB & Steam Enrichment
+// ============================================================================
+let igdbToken: string | null = null;
+let igdbTokenExpiry = 0;
 
-  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      const resp = await invoke<{
-        status: number;
-        body: string;
-        headers: Record<string, string>;
-      }>("fetch_http_url", {
-        url,
-        headers: {
-          Accept: "application/json, text/plain, */*",
-          "Accept-Language": "en-US,en;q=0.9",
-          Referer: "https://steamrip.com/",
-        },
-      });
-
-      statusCode = resp.status;
-      headersMap = resp.headers || {};
-      rawText = resp.body || "";
-
-      if (statusCode < 200 || statusCode >= 300) {
-        throw new Error(`HTTP ${statusCode}: ${rawText.slice(0, 150)}`);
-      }
-    } catch (invokeErr: any) {
-      console.warn("fetch_http_url invoke failed, attempting fallback:", invokeErr);
-      try {
-        const { fetch: tauriFetch } = await import("@tauri-apps/plugin-http");
-        const resp = await tauriFetch(url, {
-          method: "GET",
-          headers: {
-            Accept: "application/json, text/plain, */*",
-            "Accept-Language": "en-US,en;q=0.9",
-          },
-        });
-
-        statusCode = resp.status;
-        resp.headers.forEach((value, key) => {
-          headersMap[key.toLowerCase()] = value;
-        });
-
-        rawText = await resp.text();
-        if (!resp.ok) {
-          throw new Error(`HTTP ${resp.status}`);
-        }
-      } catch (pluginErr) {
-        const resp = await fetch(url, {
-          headers: {
-            Accept: "application/json",
-          },
-        });
-        statusCode = resp.status;
-        resp.headers.forEach((value, key) => {
-          headersMap[key.toLowerCase()] = value;
-        });
-        rawText = await resp.text();
-        if (!resp.ok) {
-          throw new Error(`HTTP ${resp.status}`);
-        }
-      }
-    }
-  } else {
-    const resp = await fetch(url);
-    statusCode = resp.status;
-    resp.headers.forEach((value, key) => {
-      headersMap[key.toLowerCase()] = value;
-    });
-    rawText = await resp.text();
-    if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status}`);
-    }
-  }
-
-  const trimmed = rawText.trim();
-  if (trimmed.startsWith("<")) {
-    throw new Error(
-      `Received HTML from SteamRIP instead of JSON (HTTP ${statusCode}). Cloudflare challenge or endpoint error.`
+async function getIgdbToken(): Promise<string | null> {
+  if (igdbToken && Date.now() < igdbTokenExpiry) return igdbToken;
+  if (!IGDB_CLIENT_ID || !IGDB_CLIENT_SECRET) return null;
+  try {
+    const res = await httpFetch(
+      `https://id.twitch.tv/oauth2/token?client_id=${IGDB_CLIENT_ID}&client_secret=${IGDB_CLIENT_SECRET}&grant_type=client_credentials`,
+      { method: "POST" },
     );
+    if (!res.ok) return null;
+    const data = await res.json();
+    igdbToken = data.access_token;
+    igdbTokenExpiry = Date.now() + (data.expires_in - 300) * 1000;
+    return igdbToken;
+  } catch {
+    return null;
   }
-
-  const data = JSON.parse(rawText);
-  return { data, headers: headersMap };
 }
 
-export async function startSteamRipScrape(options?: {
-  maxPages?: number;
-}): Promise<void> {
-  if (scrapeState.isRunning) {
-    console.warn("SteamRIP scrape is already running.");
-    return;
+function slugToSearchQuery(slug: string): string {
+  return slug
+    .replace(/-/g, " ")
+    .replace(/\b(v\d+|build\s*\d+)\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+const IGDB_FIELDS =
+  "id,name,slug,summary,storyline,rating,total_rating,aggregated_rating,first_release_date,genres.name,themes.name,keywords.name,videos.video_id,videos.name,cover.image_id,artworks.image_id,screenshots.image_id,external_games.category,external_games.external_game_source,external_games.uid,external_games.url";
+
+let igdbQueueTail: Promise<any> = Promise.resolve();
+let lastIgdbCallAt = 0;
+
+function runIgdbQuery(token: string, body: string): Promise<any[]> {
+  const exec = async () => {
+    const now = Date.now();
+    const waitMs = Math.max(0, 260 - (now - lastIgdbCallAt));
+    if (waitMs > 0) await sleep(waitMs);
+    lastIgdbCallAt = Date.now();
+
+    const res = await httpFetch("https://api.igdb.com/v4/games", {
+      method: "POST",
+      headers: {
+        "Client-ID": IGDB_CLIENT_ID,
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "text/plain",
+      },
+      body,
+    });
+    if (res.status === 429) {
+      await sleep(1200);
+      return runIgdbQuery(token, body);
+    }
+    if (!res.ok) return [];
+    return (await res.json()) || [];
+  };
+  igdbQueueTail = igdbQueueTail.then(exec, exec);
+  return igdbQueueTail;
+}
+
+interface IgdbEnrichData {
+  igdbId: number;
+  releaseDate: string | null;
+  description: string;
+  igdbRating: number | null;
+  videos: string[];
+  coverUrl: string | null;
+  screenshots: string[];
+  genres: string[];
+  tags: string[];
+  steamId?: string;
+}
+
+function parseIgdbRecord(g: any): IgdbEnrichData {
+  const ratingRaw = g.rating ?? g.total_rating ?? g.aggregated_rating ?? null;
+  const igdbRating = ratingRaw !== null ? Math.round(ratingRaw) : null;
+  const releaseDate = g.first_release_date
+    ? new Date(g.first_release_date * 1000).toISOString()
+    : null;
+  const genres = (g.genres || []).map((x: any) => x.name).filter(Boolean);
+  const tags = [
+    ...(g.themes || []).map((x: any) => x.name),
+    ...(g.keywords || []).map((x: any) => x.name),
+  ].filter((v: string, i: number, arr: string[]) => Boolean(v) && arr.indexOf(v) === i);
+  const videos = (g.videos || [])
+    .map((v: any) => `https://www.youtube.com/watch?v=${v.video_id}`)
+    .filter(Boolean);
+  const coverUrl = g.cover?.image_id
+    ? `https://images.igdb.com/igdb/image/upload/t_cover_big/${g.cover.image_id}.jpg`
+    : null;
+  const screenshots = (g.screenshots || []).map(
+    (s: any) => `https://images.igdb.com/igdb/image/upload/t_1080p/${s.image_id}.jpg`,
+  );
+
+  let steamId: string | undefined;
+  for (const ext of g.external_games || []) {
+    if (
+      ext.external_game_source === 1 ||
+      ext.category === 1 ||
+      (ext.url && ext.url.includes("store.steampowered.com/app/"))
+    ) {
+      if (ext.uid && /^\d+$/.test(String(ext.uid))) {
+        steamId = String(ext.uid);
+        break;
+      }
+      const m = ext.url?.match(/store\.steampowered\.com\/app\/(\d+)/);
+      if (m) {
+        steamId = m[1];
+        break;
+      }
+    }
   }
+
+  return {
+    igdbId: g.id,
+    releaseDate,
+    description: g.summary || g.storyline || "",
+    igdbRating,
+    videos,
+    coverUrl,
+    screenshots,
+    genres,
+    tags,
+    steamId,
+  };
+}
+
+async function queryIgdbBatch(slugs: string[]): Promise<Map<string, IgdbEnrichData>> {
+  const results = new Map<string, IgdbEnrichData>();
+  const token = await getIgdbToken();
+  if (!token || slugs.length === 0) return results;
+
+  for (const batch of chunkArray(slugs, 50)) {
+    const quoted = batch.map((s) => `"${s.replace(/["\\]/g, "")}"`).join(",");
+    const games = await runIgdbQuery(
+      token,
+      `where slug = (${quoted}); fields ${IGDB_FIELDS}; limit 100;`,
+    );
+    for (const g of games) {
+      if (g.slug) results.set(g.slug.toLowerCase(), parseIgdbRecord(g));
+    }
+  }
+
+  const missed = slugs.filter((s) => !results.has(s));
+  for (const slug of missed) {
+    if (isScrapeCancellationRequested) break;
+    const q = slugToSearchQuery(slug).replace(/["\\]/g, "");
+    if (!q) continue;
+    const games = await runIgdbQuery(
+      token,
+      `search "${q}"; fields ${IGDB_FIELDS}; limit 1;`,
+    );
+    if (games.length > 0) results.set(slug, parseIgdbRecord(games[0]));
+  }
+
+  return results;
+}
+
+async function searchSteamIdBySlug(slug: string): Promise<string | undefined> {
+  const q = slugToSearchQuery(slug);
+  if (!q) return undefined;
+  try {
+    const res = await httpFetch(
+      `https://store.steampowered.com/api/storesearch/?term=${encodeURIComponent(q)}&l=english&cc=US`,
+    );
+    if (!res.ok) return undefined;
+    const data = await res.json();
+    return data?.items?.[0]?.id ? String(data.items[0].id) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function fetchSteamRequirements(
+  steamId: string,
+): Promise<{ minimum: string; recommended: string } | null> {
+  try {
+    const res = await httpFetch(
+      `https://store.steampowered.com/api/appdetails?appids=${steamId}&l=english`,
+    );
+    if (res.ok) {
+      const data = await res.json();
+      const pcReq = data?.[steamId]?.data?.pc_requirements;
+      if (pcReq && !Array.isArray(pcReq)) {
+        return {
+          minimum: pcReq.minimum ? cleanText(pcReq.minimum) : "",
+          recommended: pcReq.recommended ? cleanText(pcReq.recommended) : "",
+        };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchSteamAchievements(steamId: string): Promise<SteamAchievement[]> {
+  if (!steamId || !STEAM_API_KEY) return [];
+  try {
+    const res = await httpFetch(
+      `https://api.steampowered.com/ISteamUserStats/GetSchemaForGame/v2/?key=${STEAM_API_KEY}&appid=${steamId}`,
+    );
+    if (!res.ok) return [];
+    const data = await res.json();
+    const list = data?.game?.availableGameStats?.achievements;
+    if (!Array.isArray(list)) return [];
+    return list.map((a: any) => ({
+      name: a.name || "",
+      displayName: a.displayName || a.name || "",
+      description: a.description || "",
+      icon: a.icon || "",
+      icongray: a.icongray || "",
+      hidden: Boolean(a.hidden),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+// ============================================================================
+// Main Local In-App Scraper
+// ============================================================================
+export async function runSteamRipScrape(options?: {
+  maxPages?: number;
+  force?: boolean;
+}): Promise<void> {
+  if (scrapeState.isRunning) return;
 
   isScrapeCancellationRequested = false;
   updateScrapeState({
@@ -480,137 +715,147 @@ export async function startSteamRipScrape(options?: {
     totalPages: 1,
     totalScraped: 0,
     newOrUpdatedCount: 0,
-    statusMessage: "Connecting to SteamRIP...",
+    statusMessage: "Fetching SteamRIP games list...",
     error: null,
   });
 
-  const perPage = 100;
-  let determinedTotalPages = options?.maxPages || 50;
-  let totalProcessed = 0;
-  let completedPagesCount = 0;
-  let lastUiEventTime = Date.now();
-
-  const triggerUiEvent = (force = false) => {
-    const now = Date.now();
-    if (typeof window !== "undefined" && (force || now - lastUiEventTime > 2000)) {
-      lastUiEventTime = now;
+  const triggerUiEvent = () => {
+    if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("steamrip-data-updated"));
     }
   };
 
   try {
-    // 1. Fetch page 1 first to determine total pages and show initial results
-    updateScrapeState({
-      currentPage: 1,
-      totalPages: determinedTotalPages,
-      statusMessage: `Fetching page 1 of ${determinedTotalPages}...`,
+    const [existingMap, allGames] = await Promise.all([
+      getSteamRipExistingMap(),
+      fetchAllSteamRipGames(),
+    ]);
+
+    if (allGames.length === 0) {
+      throw new Error("No games found on SteamRIP games-list-page");
+    }
+
+    const toScrape = allGames.filter((entry) => {
+      if (options?.force) return true;
+      const existingTitle =
+        existingMap.get(entry.slug) ?? existingMap.get(entry.wpSlug);
+      return existingTitle !== entry.title;
     });
 
-    const page1Url = `${WP_API_URL}?per_page=${perPage}&page=1&_fields=id,date,date_gmt,slug,link,title,content,yoast_head_json`;
-    const { data: page1Posts, headers } = await fetchHttp(page1Url);
+    const limitedList = options?.maxPages
+      ? toScrape.slice(0, options.maxPages * 50)
+      : toScrape;
 
-    const headerTotalPages =
-      headers["x-wp-totalpages"] || headers["x-wp-total-pages"];
-    if (headerTotalPages) {
-      const parsedPages = parseInt(headerTotalPages, 10);
-      if (!isNaN(parsedPages) && parsedPages > 0) {
-        determinedTotalPages = options?.maxPages
-          ? Math.min(options.maxPages, parsedPages)
-          : parsedPages;
-      }
+    if (limitedList.length === 0) {
+      updateScrapeState({
+        isRunning: false,
+        currentPage: 1,
+        totalPages: 1,
+        totalScraped: 0,
+        newOrUpdatedCount: 0,
+        statusMessage: `Up to date! All ${allGames.length} SteamRIP games are already synced.`,
+      });
+      return;
     }
 
-    if (Array.isArray(page1Posts) && page1Posts.length > 0) {
-      const parsedBatch: RepackPost[] = [];
-      for (const rawPost of page1Posts) {
-        const parsed = parseSteamRipGamePost(rawPost);
-        if (parsed) {parsedBatch.push(parsed);}
-      }
-      if (parsedBatch.length > 0) {
-        await saveSteamRipPosts(parsedBatch);
-        totalProcessed += parsedBatch.length;
-      }
-    }
-
-    completedPagesCount = 1;
+    const chunks = chunkArray(limitedList, 60);
     updateScrapeState({
-      currentPage: 1,
-      totalPages: determinedTotalPages,
-      totalScraped: totalProcessed,
-      newOrUpdatedCount: totalProcessed,
-      statusMessage: `Scraped page 1 of ${determinedTotalPages} (${totalProcessed} games saved)`,
+      currentPage: 0,
+      totalPages: Math.max(chunks.length, 1),
+      statusMessage: `Found ${allGames.length} games (${limitedList.length} new/updated to sync)...`,
     });
-    triggerUiEvent(true);
 
-    // 2. Fetch remaining pages with concurrency pool
-    const remainingPages: number[] = [];
-    for (let p = 2; p <= determinedTotalPages; p++) {
-      if (options?.maxPages && p > options.maxPages) {break;}
-      remainingPages.push(p);
-    }
+    let totalProcessed = 0;
 
-    if (remainingPages.length > 0 && !isScrapeCancellationRequested) {
-      const CONCURRENCY = 4;
-      let nextPageIndex = 0;
+    for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+      if (isScrapeCancellationRequested) break;
+      const chunk = chunks[cIdx];
 
-      async function worker() {
-        while (nextPageIndex < remainingPages.length && !isScrapeCancellationRequested) {
-          const currentPageNum = remainingPages[nextPageIndex++];
+      // 1. Batch fetch SteamRIP posts + IGDB metadata simultaneously
+      const parsedMap = new Map<string, RepackPost>();
+      const [, igdbMap] = await Promise.all([
+        mapWithConcurrency(chunkArray(chunk, 20), 6, async (batch) => {
+          const wpSlugs = batch.map((e) => encodeURIComponent(e.wpSlug)).join(",");
           try {
-            const pageUrl = `${WP_API_URL}?per_page=${perPage}&page=${currentPageNum}&_fields=id,date,date_gmt,slug,link,title,content,yoast_head_json`;
-            const { data: posts } = await fetchHttp(pageUrl);
-
-            if (Array.isArray(posts) && posts.length > 0 && !isScrapeCancellationRequested) {
-              const batch: RepackPost[] = [];
-              for (const rawPost of posts) {
-                const parsed = parseSteamRipGamePost(rawPost);
-                if (parsed) {batch.push(parsed);}
-              }
-
-              if (batch.length > 0 && !isScrapeCancellationRequested) {
-                await saveSteamRipPosts(batch);
-                totalProcessed += batch.length;
+            const raw = await fetchText(
+              `${WP_API_URL}?slug=${wpSlugs}&per_page=20&_fields=id,date,date_gmt,slug,link,title,content,yoast_head_json`,
+            );
+            const posts = JSON.parse(raw);
+            if (Array.isArray(posts)) {
+              for (const p of posts) {
+                const parsed = parseSteamRipGamePost(p);
+                if (parsed) parsedMap.set(parsed.id, parsed);
               }
             }
+          } catch (_) {}
+        }),
+        queryIgdbBatch(chunk.map((e) => e.slug)),
+      ]);
 
-            completedPagesCount++;
-            updateScrapeState({
-              currentPage: completedPagesCount,
-              totalPages: determinedTotalPages,
-              totalScraped: totalProcessed,
-              newOrUpdatedCount: totalProcessed,
-              statusMessage: `Scraped ${completedPagesCount} of ${determinedTotalPages} pages (${totalProcessed} games saved)`,
-            });
-            triggerUiEvent(false);
-          } catch (pageErr: any) {
-            console.warn(`Error scraping page ${currentPageNum}:`, pageErr);
-            completedPagesCount++;
-            updateScrapeState({
-              currentPage: completedPagesCount,
-              totalPages: determinedTotalPages,
-            });
+      // 2. Enrich with Steam (only fetch requirements if SteamRIP post didn't include them)
+      const enrichedBatch: RepackPost[] = [];
+
+      await mapWithConcurrency(chunk, 14, async (entry) => {
+        const post = parsedMap.get(entry.slug);
+        if (!post) return;
+
+        const igdb = igdbMap.get(entry.slug);
+        let steamId = post.steamId || igdb?.steamId;
+        if (!steamId) {
+          steamId = await searchSteamIdBySlug(entry.slug);
+        }
+
+        if (steamId) {
+          const needReqs = !post.systemRequirements;
+          const [reqs, achs] = await Promise.all([
+            needReqs ? fetchSteamRequirements(steamId) : Promise.resolve(null),
+            fetchSteamAchievements(steamId),
+          ]);
+          if (reqs) post.systemRequirements = reqs;
+          if (achs.length > 0) post.achievements = achs;
+          post.steamId = steamId;
+        }
+
+        if (igdb) {
+          post.igdbId = igdb.igdbId;
+          post.igdbRating = igdb.igdbRating;
+          post.releaseDate = igdb.releaseDate;
+          if (igdb.description) post.description = igdb.description;
+          if (igdb.coverUrl) post.coverUrl = igdb.coverUrl;
+          if (igdb.genres.length > 0) post.genres = igdb.genres;
+          if (igdb.tags.length > 0) post.tags = igdb.tags;
+          if (igdb.videos.length > 0) post.videos = igdb.videos;
+          if (igdb.screenshots.length > 0) {
+            post.screenshots = Array.from(
+              new Set([...igdb.screenshots, ...post.screenshots]),
+            );
           }
         }
+
+        enrichedBatch.push(post);
+      });
+
+      if (enrichedBatch.length > 0) {
+        await saveSteamRipPosts(enrichedBatch);
+        totalProcessed += enrichedBatch.length;
+        triggerUiEvent();
       }
 
-      const workers = Array.from(
-        { length: Math.min(CONCURRENCY, remainingPages.length) },
-        () => worker()
-      );
-      await Promise.all(workers);
+      updateScrapeState({
+        currentPage: cIdx + 1,
+        totalPages: chunks.length,
+        totalScraped: totalProcessed,
+        newOrUpdatedCount: totalProcessed,
+        statusMessage: `Synced batch ${cIdx + 1}/${chunks.length} (${totalProcessed}/${limitedList.length} games)`,
+      });
     }
 
-    if (isScrapeCancellationRequested) {
-      updateScrapeState({
-        isRunning: false,
-        statusMessage: `Scraping stopped. ${totalProcessed} games saved in local database.`,
-      });
-    } else {
-      updateScrapeState({
-        isRunning: false,
-        statusMessage: `Scraping completed. ${totalProcessed} games saved in local database.`,
-      });
-    }
+    updateScrapeState({
+      isRunning: false,
+      statusMessage: isScrapeCancellationRequested
+        ? `Scraping stopped. ${totalProcessed} games saved.`
+        : `Completed! ${totalProcessed} new/updated games synced.`,
+    });
   } catch (err: any) {
     console.error("SteamRIP Scrape error:", err);
     updateScrapeState({
@@ -620,70 +865,51 @@ export async function startSteamRipScrape(options?: {
     });
   } finally {
     isScrapeCancellationRequested = false;
-    triggerUiEvent(true);
+    triggerUiEvent();
   }
+}
+
+export async function startSteamRipScrape(options?: {
+  maxPages?: number;
+  force?: boolean;
+}): Promise<void> {
+  return runSteamRipScrape(options);
 }
 
 export function stopSteamRipScrape(): void {
-  if (!scrapeState.isRunning) {return;}
+  if (!scrapeState.isRunning) return;
   isScrapeCancellationRequested = true;
-  updateScrapeState({
-    statusMessage: "Stopping scraper...",
-  });
+  updateScrapeState({ statusMessage: "Stopping scraper..." });
 }
 
-/**
- * Checks SteamRIP API for newly published posts that are not yet in the local database.
- * If new posts are discovered, they are parsed and stored in SQLite.
- */
 export async function checkForNewSteamRipPosts(): Promise<{ newCount: number }> {
-  if (scrapeState.isRunning) {
-    return { newCount: 0 };
-  }
+  if (scrapeState.isRunning) return { newCount: 0 };
 
-  const existingIds = await getSteamRipExistingIds();
-  const perPage = 50;
-  let page = 1;
-  const newPosts: RepackPost[] = [];
-  const maxPages = 5;
+  const existingMap = await getSteamRipExistingMap();
+  const allGames = await fetchAllSteamRipGames();
+  const newEntries = allGames
+    .filter((entry) => {
+      const existingTitle =
+        existingMap.get(entry.slug) ?? existingMap.get(entry.wpSlug);
+      return existingTitle !== entry.title;
+    })
+    .slice(0, 40);
 
-  while (page <= maxPages) {
-    const pageUrl = `${WP_API_URL}?per_page=${perPage}&page=${page}&_fields=id,date,date_gmt,slug,link,title,content,yoast_head_json`;
-    let posts: any[] = [];
-    try {
-      const res = await fetchHttp(pageUrl);
-      posts = res.data;
-    } catch (e) {
-      console.warn(`checkForNewSteamRipPosts failed on page ${page}:`, e);
-      break;
+  if (newEntries.length === 0) return { newCount: 0 };
+
+  const wpSlugs = newEntries.map((e) => encodeURIComponent(e.wpSlug)).join(",");
+  let newPosts: RepackPost[] = [];
+  try {
+    const raw = await fetchText(
+      `${WP_API_URL}?slug=${wpSlugs}&per_page=40&_fields=id,date,date_gmt,slug,link,title,content,yoast_head_json`,
+    );
+    const posts = JSON.parse(raw);
+    if (Array.isArray(posts)) {
+      newPosts = posts
+        .map(parseSteamRipGamePost)
+        .filter((p): p is RepackPost => Boolean(p));
     }
-
-    if (!Array.isArray(posts) || posts.length === 0) {
-      break;
-    }
-
-    let foundExisting = false;
-    for (const rawPost of posts) {
-      const postId = String(rawPost.id || rawPost.link || rawPost.slug).trim();
-      const postUrl = String(rawPost.link || "").trim();
-
-      if (existingIds.has(postId) || (postUrl && existingIds.has(postUrl))) {
-        foundExisting = true;
-        continue;
-      }
-
-      const parsed = parseSteamRipGamePost(rawPost);
-      if (parsed) {
-        newPosts.push(parsed);
-      }
-    }
-
-    if (foundExisting || newPosts.length === 0) {
-      break;
-    }
-
-    page++;
-  }
+  } catch (_) {}
 
   if (newPosts.length > 0) {
     await saveSteamRipPosts(newPosts);

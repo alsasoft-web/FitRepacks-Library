@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Stack,
@@ -38,7 +38,6 @@ import {
   FileCode,
   HardDrive,
   FileText,
-  Trash2,
   AlertTriangle,
   Folder,
   FolderOpen,
@@ -53,6 +52,9 @@ import {
   MagnetDownloadItem,
   isTorrentAlreadyInQueue,
   startDirectDownload,
+  ensureTorrentRunning,
+  getSelectedFileIndices,
+  toggleAllDownloadsPause,
 } from "../lib/downloadQueueStore";
 import { HoldToConfirmButton } from "./HoldToConfirmButton";
 
@@ -62,20 +64,17 @@ export const DownloadsView: React.FC = () => {
   const [activeFilesFilter, setActiveFilesFilter] = useState<Record<string, boolean>>({});
   const [deleteTarget, setDeleteTarget] = useState<MagnetDownloadItem | null>(null);
 
-  const {
-    queuedGames,
-    magnetDownloads,
-    aggregateStats,
-    removeGameFromQueue,
-    toggleFileSelection,
-    moveFileOrder,
-    toggleGamePause,
-    addMagnetDownload,
-    removeMagnetDownload,
-    toggleMagnetPause,
-    toggleMagnetFileSelection,
-    syncFromLiveStats,
-  } = useDownloadQueueStore();
+  const queuedGames = useDownloadQueueStore((s) => s.queuedGames);
+  const magnetDownloads = useDownloadQueueStore((s) => s.magnetDownloads);
+  const aggregateStats = useDownloadQueueStore((s) => s.aggregateStats);
+  const removeGameFromQueue = useDownloadQueueStore((s) => s.removeGameFromQueue);
+  const toggleFileSelection = useDownloadQueueStore((s) => s.toggleFileSelection);
+  const moveFileOrder = useDownloadQueueStore((s) => s.moveFileOrder);
+  const toggleGamePause = useDownloadQueueStore((s) => s.toggleGamePause);
+  const addMagnetDownload = useDownloadQueueStore((s) => s.addMagnetDownload);
+  const removeMagnetDownload = useDownloadQueueStore((s) => s.removeMagnetDownload);
+  const toggleMagnetPause = useDownloadQueueStore((s) => s.toggleMagnetPause);
+  const toggleMagnetFileSelection = useDownloadQueueStore((s) => s.toggleMagnetFileSelection);
 
   const [installStatusMsg, setInstallStatusMsg] = useState<{
     id: string;
@@ -102,7 +101,11 @@ export const DownloadsView: React.FC = () => {
 
   const handleInstallDownloadedGame = async (item: MagnetDownloadItem) => {
     if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
-      alert("Installer auto-detection is available in the desktop application.");
+      setInstallStatusMsg({
+        id: item.id,
+        type: "info",
+        text: "Installer auto-detection is available in the desktop application.",
+      });
       return;
     }
 
@@ -242,12 +245,14 @@ export const DownloadsView: React.FC = () => {
 
 
 
-  const handleToggleMagnetPause = async (
+  const handleToggleMagnetPause = useCallback(async (
     id: string,
     infoHash?: string,
     currentStatus?: string,
   ) => {
-    const dl = magnetDownloads.find((d) => d.id === id);
+    const dl = useDownloadQueueStore
+      .getState()
+      .magnetDownloads.find((d) => d.id === id);
     if (dl?.kind === "direct") {
       if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
         if (currentStatus === "downloading") {
@@ -273,43 +278,23 @@ export const DownloadsView: React.FC = () => {
           if (infoHash) {
             await invoke("pause_torrent_download", { infoHash });
           }
-        } else {
-          let resumed = false;
-          if (infoHash) {
-            resumed = await invoke<boolean>("resume_torrent_download", { infoHash });
-          }
-          if (!resumed) {
-            const dl = magnetDownloads.find((d) => d.id === id);
-            if (dl && dl.magnetUrl) {
-              const selectedIndices: number[] = [];
-              dl.files?.forEach((f, idx) => {
-                if (f.isSelected) {selectedIndices.push(idx);}
-              });
-              const newHash = await invoke<string>("start_torrent_download", {
-                magnetUrl: dl.magnetUrl,
-                downloadDir: dl.downloadDir || "C:\\Games\\Downloads",
-                selectedFileIndices:
-                  dl.files && selectedIndices.length < dl.files.length
-                    ? selectedIndices
-                    : null,
-              });
-              if (newHash && newHash !== "list_only") {
-                useDownloadQueueStore.setState((prev) => ({
-                  magnetDownloads: prev.magnetDownloads.map((item) =>
-                    item.id === id ? { ...item, infoHash: newHash } : item,
-                  ),
-                }));
-              }
-            }
-          }
+        } else if (dl) {
+          await ensureTorrentRunning(dl);
         }
       } catch (err) {
         console.error("Failed to toggle torrent pause:", err);
+        useDownloadQueueStore.setState((prev) => ({
+          magnetDownloads: prev.magnetDownloads.map((item) =>
+            item.id === id
+              ? { ...item, status: "error" as const, error: String(err) }
+              : item,
+          ),
+        }));
       }
     }
-  };
+  }, [toggleMagnetPause]);
 
-  const handleRecheckMagnet = async (item: MagnetDownloadItem) => {
+  const handleRecheckMagnet = useCallback(async (item: MagnetDownloadItem) => {
     if (!item.magnetUrl) {return;}
     if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
       try {
@@ -320,40 +305,50 @@ export const DownloadsView: React.FC = () => {
                   ...d,
                   status: "checking" as const,
                   eta: "Rehashing / Verifying...",
+                  error: undefined,
+                  files: d.files?.map((f) =>
+                    !f.isSelected || f.status === "completed" || f.status === "skipped"
+                      ? f
+                      : { ...f, status: "checking" as const },
+                  ),
                 }
               : d,
           ),
         }));
 
-        const selectedIndices: number[] = [];
-        item.files?.forEach((f, idx) => {
-          if (f.isSelected) {selectedIndices.push(idx);}
-        });
-
         const newHash = await invoke<string>("recheck_torrent_download", {
           infoHash: item.infoHash || "",
           magnetUrl: item.magnetUrl,
           downloadDir: item.downloadDir || "C:\\Games\\Downloads",
-          selectedFileIndices:
-            item.files && selectedIndices.length < item.files.length
-              ? selectedIndices
-              : null,
+          selectedFileIndices: getSelectedFileIndices(item.files),
         });
 
         if (newHash && newHash !== "list_only") {
           useDownloadQueueStore.setState((prev) => ({
             magnetDownloads: prev.magnetDownloads.map((d) =>
               d.id === item.id
-                ? { ...d, infoHash: newHash, status: "downloading" as const }
+                ? {
+                    ...d,
+                    infoHash: newHash,
+                    status: "downloading" as const,
+                    eta: "Connecting...",
+                  }
                 : d,
             ),
           }));
         }
       } catch (err) {
         console.error("Failed to recheck torrent:", err);
+        useDownloadQueueStore.setState((prev) => ({
+          magnetDownloads: prev.magnetDownloads.map((d) =>
+            d.id === item.id
+              ? { ...d, status: "error" as const, error: String(err) }
+              : d,
+          ),
+        }));
       }
     }
-  };
+  }, []);
 
   const handleRemoveMagnet = async (id: string, infoHash?: string) => {
     const target = magnetDownloads.find((d) => d.id === id);
@@ -415,22 +410,8 @@ export const DownloadsView: React.FC = () => {
       return;
     }
 
-    let infoHash: string | undefined = undefined;
     const downloadDir = "C:\\Games\\Downloads";
-
-    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-      try {
-        infoHash = await invoke<string>("start_torrent_download", {
-          magnetUrl: cleanMagnet,
-          downloadDir,
-          selectedFileIndices: null,
-        });
-      } catch (err) {
-        console.error("Failed to start torrent download:", err);
-      }
-    }
-
-    addMagnetDownload({
+    const downloadId = addMagnetDownload({
       title: cleanMagnet.startsWith("magnet:")
         ? decodeURIComponent(
             cleanMagnet.split("dn=")[1]?.split("&")[0] || "Direct Torrent Download",
@@ -439,10 +420,44 @@ export const DownloadsView: React.FC = () => {
       magnetUrl: cleanMagnet,
       size: "Dynamic",
       downloadDir,
-      infoHash: infoHash && infoHash !== "list_only" ? infoHash : undefined,
     });
 
     setMagnetInput("");
+
+    const addedItem = useDownloadQueueStore
+      .getState()
+      .magnetDownloads.find((d) => d.id === downloadId);
+
+    if (
+      addedItem &&
+      addedItem.status !== "queued" &&
+      typeof window !== "undefined" &&
+      "__TAURI_INTERNALS__" in window
+    ) {
+      try {
+        const infoHash = await invoke<string>("start_torrent_download", {
+          magnetUrl: cleanMagnet,
+          downloadDir,
+          selectedFileIndices: null,
+        });
+        if (infoHash && infoHash !== "list_only") {
+          useDownloadQueueStore.setState((prev) => ({
+            magnetDownloads: prev.magnetDownloads.map((item) =>
+              item.id === downloadId ? { ...item, infoHash } : item,
+            ),
+          }));
+        }
+      } catch (err) {
+        console.error("Failed to start torrent download:", err);
+        useDownloadQueueStore.setState((prev) => ({
+          magnetDownloads: prev.magnetDownloads.map((item) =>
+            item.id === downloadId
+              ? { ...item, status: "error" as const, error: String(err) }
+              : item,
+          ),
+        }));
+      }
+    }
   };
 
   const toggleExpandItem = (id: string) => {
@@ -473,8 +488,38 @@ export const DownloadsView: React.FC = () => {
           </Text>
         </Box>
 
-        {/* Aggregate Bandwidth Stats */}
+        {/* Aggregate Bandwidth Stats & Global Pause/Resume */}
         <Group gap="md">
+          {magnetDownloads.some((d) => d.status !== "completed") && (
+            <Button
+              size="xs"
+              variant="light"
+              color={
+                magnetDownloads.some(
+                  (d) => d.status === "downloading" || d.status === "checking",
+                )
+                  ? "yellow"
+                  : "teal"
+              }
+              leftSection={
+                magnetDownloads.some(
+                  (d) => d.status === "downloading" || d.status === "checking",
+                ) ? (
+                  <Pause size={14} />
+                ) : (
+                  <Play size={14} />
+                )
+              }
+              radius="md"
+              onClick={() => toggleAllDownloadsPause()}
+            >
+              {magnetDownloads.some(
+                (d) => d.status === "downloading" || d.status === "checking",
+              )
+                ? "Pause All"
+                : "Resume All"}
+            </Button>
+          )}
           <Paper p="xs" radius="md" bg="var(--mantine-color-default)">
             <Group gap="xs">
               <ArrowDown size={16} color="#38d9a9" />
@@ -576,24 +621,39 @@ export const DownloadsView: React.FC = () => {
                           <Text fw={700} size="sm" lineClamp={1}>
                             {item.title}
                           </Text>
-                          <Badge color="blue" size="xs" variant="filled">
-                            Torrent
-                          </Badge>
                           <Badge
-                            color={
-                              item.status === "completed"
-                                ? "teal"
-                                : item.status === "downloading"
-                                ? "cyan"
-                                : item.status === "checking"
-                                ? "orange"
-                                : "yellow"
-                            }
+                            color={item.kind === "direct" ? "violet" : "blue"}
                             size="xs"
-                            variant="light"
+                            variant="filled"
                           >
-                            {item.status === "checking" ? "checking files" : item.status}
+                            {item.kind === "direct" ? "Direct" : "Torrent"}
                           </Badge>
+                          {(() => {
+                            const isParentChecking =
+                              item.status === "checking" ||
+                              (item.status === "downloading" &&
+                                (item.eta?.includes("Rehashing") ||
+                                  item.eta?.includes("Checking")));
+                            return (
+                              <Badge
+                                color={
+                                  item.status === "completed"
+                                    ? "teal"
+                                    : item.status === "error"
+                                    ? "red"
+                                    : isParentChecking
+                                    ? "orange"
+                                    : item.status === "downloading"
+                                    ? "cyan"
+                                    : "yellow"
+                                }
+                                size="xs"
+                                variant="light"
+                              >
+                                {isParentChecking ? "checking files" : item.status}
+                              </Badge>
+                            );
+                          })()}
                         </Group>
                         <Group gap="md">
                           <Text size="xs" c="dimmed" ff="monospace">
@@ -705,10 +765,22 @@ export const DownloadsView: React.FC = () => {
                       )}
 
                       {item.status !== "completed" && (
-                        <Tooltip label={item.status === "downloading" ? "Pause" : "Resume"}>
+                        <Tooltip
+                          label={
+                            item.status === "downloading" ||
+                            item.status === "checking"
+                              ? "Pause"
+                              : "Resume"
+                          }
+                        >
                           <ActionIcon
                             variant="light"
-                            color={item.status === "downloading" ? "yellow" : "teal"}
+                            color={
+                              item.status === "downloading" ||
+                              item.status === "checking"
+                                ? "yellow"
+                                : "teal"
+                            }
                             size="sm"
                             radius="md"
                             onClick={() =>
@@ -719,7 +791,12 @@ export const DownloadsView: React.FC = () => {
                               )
                             }
                           >
-                            {item.status === "downloading" ? <Pause size={14} /> : <Play size={14} />}
+                            {item.status === "downloading" ||
+                            item.status === "checking" ? (
+                              <Pause size={14} />
+                            ) : (
+                              <Play size={14} />
+                            )}
                           </ActionIcon>
                         </Tooltip>
                       )}
@@ -756,6 +833,8 @@ export const DownloadsView: React.FC = () => {
                     color={
                       item.status === "completed"
                         ? "teal"
+                        : item.status === "error"
+                        ? "red"
                         : item.status === "checking"
                         ? "orange"
                         : "blue"
@@ -764,6 +843,14 @@ export const DownloadsView: React.FC = () => {
                     radius="xl"
                     animated={item.status === "downloading" || item.status === "checking"}
                   />
+
+                  {item.status === "error" && item.error && (
+                    <Alert color="red" variant="light" radius="md" p="xs">
+                      <Text size="xs" fw={500}>
+                        {item.error}
+                      </Text>
+                    </Alert>
+                  )}
 
                   {installStatusMsg && installStatusMsg.id === item.id && (
                     <Alert
@@ -842,6 +929,18 @@ export const DownloadsView: React.FC = () => {
 
                           return filteredFiles.map((file) => {
                             const filePct = file.progressPercent ?? (file.status === "completed" ? 100 : 0);
+                            const isParentRehashing =
+                              item.status === "checking" ||
+                              (item.status === "downloading" &&
+                                (item.eta?.includes("Rehashing") ||
+                                  item.eta?.includes("Checking")));
+                            const effectiveFileStatus =
+                              file.isSelected &&
+                              file.status !== "completed" &&
+                              file.status !== "skipped" &&
+                              isParentRehashing
+                                ? "checking"
+                                : file.status;
                             return (
                               <Paper
                                 key={file.id}
@@ -851,11 +950,11 @@ export const DownloadsView: React.FC = () => {
                               style={{
                                 opacity: file.isSelected ? 1 : 0.5,
                                 border:
-                                  file.status === "checking"
+                                  effectiveFileStatus === "checking"
                                     ? "1px solid var(--mantine-color-orange-7)"
-                                    : file.status === "downloading"
+                                    : effectiveFileStatus === "downloading"
                                     ? "1px solid var(--mantine-color-teal-7)"
-                                    : file.status === "paused"
+                                    : effectiveFileStatus === "paused"
                                     ? "1px solid var(--mantine-color-orange-7)"
                                     : "1px solid var(--mantine-color-default-border)",
                               }}
@@ -894,7 +993,7 @@ export const DownloadsView: React.FC = () => {
                                         ? `${file.downloadedFormatted} / ${file.size} (${filePct.toFixed(1)}%)`
                                         : `${file.size} (0.0%)`}
                                     </Text>
-                                    {file.status === "completed" && (
+                                    {effectiveFileStatus === "completed" && (
                                       <Badge
                                         size="xs"
                                         color="teal"
@@ -904,7 +1003,7 @@ export const DownloadsView: React.FC = () => {
                                         Done
                                       </Badge>
                                     )}
-                                    {file.status === "checking" && (
+                                    {effectiveFileStatus === "checking" && (
                                       <Badge
                                         size="xs"
                                         color="orange"
@@ -914,12 +1013,12 @@ export const DownloadsView: React.FC = () => {
                                         Verifying
                                       </Badge>
                                     )}
-                                    {file.status === "downloading" && (
+                                    {effectiveFileStatus === "downloading" && (
                                       <Badge size="xs" color="teal" variant="filled">
                                         Downloading
                                       </Badge>
                                     )}
-                                    {file.status === "paused" && (
+                                    {effectiveFileStatus === "paused" && (
                                       <Badge
                                         size="xs"
                                         color="orange"
@@ -929,7 +1028,7 @@ export const DownloadsView: React.FC = () => {
                                         Paused
                                       </Badge>
                                     )}
-                                    {file.status === "pending" && (
+                                    {effectiveFileStatus === "pending" && (
                                       <Badge
                                         size="xs"
                                         color="gray"
@@ -939,7 +1038,7 @@ export const DownloadsView: React.FC = () => {
                                         Queued
                                       </Badge>
                                     )}
-                                    {file.status === "skipped" && (
+                                    {effectiveFileStatus === "skipped" && (
                                       <Badge size="xs" color="dark" variant="outline">
                                         Skipped
                                       </Badge>

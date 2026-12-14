@@ -559,11 +559,13 @@ export const TorrentDownloadModal: React.FC<TorrentDownloadModalProps> = ({
       return;
     }
 
-    // Map selected files to indices if selective
+    // Only pass selective file indices when we resolved real torrent metadata
     const selectedIndices: number[] = [];
-    files.forEach((f, idx) => {
-      if (f.isSelected) {selectedIndices.push(idx);}
-    });
+    if (isLiveMetadata) {
+      files.forEach((f, idx) => {
+        if (f.isSelected) {selectedIndices.push(idx);}
+      });
+    }
 
     const resolvedHash = magnetInfo.hash;
 
@@ -574,7 +576,7 @@ export const TorrentDownloadModal: React.FC<TorrentDownloadModalProps> = ({
       size: selectedStats.size,
       downloadDir: effectiveDownloadDir,
       coverUrl,
-      files,
+      files: isLiveMetadata ? files : [],
       infoHash: resolvedHash,
     });
 
@@ -585,41 +587,51 @@ export const TorrentDownloadModal: React.FC<TorrentDownloadModalProps> = ({
       onDownloadStarted();
     }
 
+    // Check if the added download was started immediately or queued
+    const addedItem = useDownloadQueueStore
+      .getState()
+      .magnetDownloads.find((d) => d.id === downloadId);
+    const shouldStartNow = addedItem?.status !== "queued";
+
     // Asynchronously initiate native torrent session and folder cover icon in background
     if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
       import("@tauri-apps/api/core")
         .then(({ invoke }) => {
-          invoke<string>("start_torrent_download", {
-            magnetUrl,
-            downloadDir: effectiveDownloadDir,
-            selectedFileIndices:
-              selectedIndices.length < files.length ? selectedIndices : null,
-          })
-            .then((infoHash) => {
-              if (infoHash && infoHash !== "list_only" && infoHash !== resolvedHash) {
+          if (shouldStartNow) {
+            invoke<string>("start_torrent_download", {
+              magnetUrl,
+              downloadDir: effectiveDownloadDir,
+              selectedFileIndices:
+                isLiveMetadata && selectedIndices.length < files.length
+                  ? selectedIndices
+                  : null,
+            })
+              .then((infoHash) => {
+                if (infoHash && infoHash !== "list_only" && infoHash !== resolvedHash) {
+                  useDownloadQueueStore.setState((prev) => ({
+                    magnetDownloads: prev.magnetDownloads.map((item) =>
+                      item.id === downloadId || (item.infoHash && item.infoHash === resolvedHash)
+                        ? { ...item, infoHash }
+                        : item,
+                    ),
+                  }));
+                }
+              })
+              .catch((err) => {
+                console.error("Failed to start native torrent download:", err);
                 useDownloadQueueStore.setState((prev) => ({
                   magnetDownloads: prev.magnetDownloads.map((item) =>
-                    item.id === downloadId || (item.infoHash && item.infoHash === resolvedHash)
-                      ? { ...item, infoHash }
+                    item.id === downloadId
+                      ? {
+                          ...item,
+                          status: "error" as const,
+                          eta: `Error: ${err?.message || err}`,
+                        }
                       : item,
                   ),
                 }));
-              }
-            })
-            .catch((err) => {
-              console.error("Failed to start native torrent download:", err);
-              useDownloadQueueStore.setState((prev) => ({
-                magnetDownloads: prev.magnetDownloads.map((item) =>
-                  item.id === downloadId
-                    ? {
-                        ...item,
-                        status: "error" as const,
-                        eta: `Error: ${err?.message || err}`,
-                      }
-                    : item,
-                ),
-              }));
-            });
+              });
+          }
 
           const torrentSettings = getTorrentSettings();
           if (torrentSettings.applyFolderCoverIcon && coverUrl) {

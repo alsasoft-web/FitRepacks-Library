@@ -1673,7 +1673,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       step={500}
                       value={downloadLimit}
                       onChange={(val) => {
-                        const num = typeof val === "number" ? val : 0;
+                        const num =
+                          typeof val === "number"
+                            ? val
+                            : val === ""
+                              ? 0
+                              : Math.max(0, Number(val) || 0);
                         updateTorrentSetting("downloadLimitKbps", num);
                       }}
                       size="sm"
@@ -1695,7 +1700,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       step={250}
                       value={uploadLimit}
                       onChange={(val) => {
-                        const num = typeof val === "number" ? val : 0;
+                        const num =
+                          typeof val === "number"
+                            ? val
+                            : val === ""
+                              ? 0
+                              : Math.max(0, Number(val) || 0);
                         updateTorrentSetting("uploadLimitKbps", num);
                       }}
                       size="sm"
@@ -1828,7 +1838,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           </Stack>
                           <Select
                             data={[
-                              { value: "F9", label: "F9 (Recommended - Default)" },
+                              { value: "Shift+Tab", label: "Shift + Tab (Recommended - Default)" },
+                              { value: "F9", label: "F9" },
                               { value: "F8", label: "F8" },
                               { value: "F10", label: "F10" },
                               { value: "F11", label: "F11" },

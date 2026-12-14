@@ -34,11 +34,14 @@ import { DownloadsView } from "../components/DownloadsView";
 import { SettingsModal } from "../components/SettingsModal";
 import { MapsBrowserModal, MapViewerModal } from "../components/maps";
 import { ProcessBoosterModal } from "../components/ProcessBoosterModal";
+import { UserMenu } from "../components/auth/UserMenu";
+import { SocialView } from "../components/social/SocialView";
+import { useAuthStore } from "../lib/authStore";
+import { syncCloudLibrary } from "../lib/cloudLibrarySync";
 import { useAppUpdater } from "../lib/updater";
 import {
   useDownloadQueueStore,
   resumeActiveDownloadsOnStartup,
-  toggleAllDownloadsPause,
 } from "../lib/downloadQueueStore";
 import {
   initRepackSubscription,
@@ -79,6 +82,7 @@ import {
   Slider,
   Checkbox,
   Divider,
+  Loader,
 } from "@mantine/core";
 import { useNetwork } from "@mantine/hooks";
 import {
@@ -111,124 +115,60 @@ import {
   Lock,
   Filter,
   Pin,
+  Users,
 } from "lucide-react";
 
-// Memoized Header Live Download Progress (prevents Home from re-rendering every 1s during downloads)
-const HeaderDownloadProgress: React.FC<{
-  onOpenDownloads: () => void;
-}> = React.memo(({ onOpenDownloads }) => {
-  const magnetDownloads = useDownloadQueueStore(
-    (state) => state.magnetDownloads,
-  );
-  const queuedGames = useDownloadQueueStore((state) => state.queuedGames);
-  const aggregateStats = useDownloadQueueStore((state) => state.aggregateStats);
+// Memoized Downloads-tab progress bar (only re-renders this tiny indicator on download ticks)
+const DownloadsNavProgressBar: React.FC = React.memo(() => {
+  const magnetDownloads = useDownloadQueueStore((s) => s.magnetDownloads);
+  const queuedGames = useDownloadQueueStore((s) => s.queuedGames);
 
-  const incompleteTorrents = useMemo(
+  const incomplete = useMemo(
     () => magnetDownloads.filter((t) => t.status !== "completed"),
     [magnetDownloads],
   );
-  const activeDownloadingTorrents = useMemo(
-    () => incompleteTorrents.filter((t) => t.status === "downloading"),
-    [incompleteTorrents],
+  const hasQueuedGames = useMemo(
+    () => queuedGames.some((g) => g.status !== "completed"),
+    [queuedGames],
   );
-  const isAllPaused =
-    incompleteTorrents.length > 0 && activeDownloadingTorrents.length === 0;
-  const hasDownloads =
-    incompleteTorrents.length > 0 ||
-    aggregateStats.activeCount > 0 ||
-    queuedGames.some((g) => g.status !== "completed");
 
-  const totalDownloadProgress =
-    incompleteTorrents.length > 0
-      ? incompleteTorrents.reduce(
-          (acc, curr) => acc + (curr.progress || 0),
-          0,
-        ) / incompleteTorrents.length
+  if (incomplete.length === 0 && !hasQueuedGames) {return null;}
+
+  const isActive = incomplete.some(
+    (t) => t.status === "downloading" || t.status === "checking",
+  );
+  const hasError = !isActive && incomplete.some((t) => t.status === "error");
+  const progress =
+    incomplete.length > 0
+      ? incomplete.reduce((acc, t) => acc + (t.progress || 0), 0) / incomplete.length
       : 0;
 
-  if (!hasDownloads) {return null;}
+  const barColor = hasError ? "#fa5252" : isActive ? "#20c997" : "#fab005";
 
   return (
-    <Paper
-      px="xs"
-      py={4}
-      radius="xl"
-      bg="var(--mantine-color-default)"
+    <Box
       style={{
-        border: isAllPaused
-          ? "1px solid var(--mantine-color-yellow-7)"
-          : "1px solid var(--mantine-color-teal-7)",
-        boxShadow: isAllPaused
-          ? "0 0 10px rgba(250, 176, 5, 0.15)"
-          : "0 0 10px rgba(32, 201, 151, 0.2)",
-        transition: "all 0.2s ease",
+        position: "absolute",
+        left: 4,
+        right: 4,
+        bottom: 1,
+        height: 2.5,
+        borderRadius: 999,
+        backgroundColor: "rgba(255, 255, 255, 0.14)",
+        overflow: "hidden",
+        pointerEvents: "none",
       }}
     >
-      <Group gap={6}>
-        <Tooltip
-          label={
-            isAllPaused ? "Resume all downloads" : "Pause all downloads"
-          }
-        >
-          <ActionIcon
-            size={24}
-            variant="subtle"
-            color={isAllPaused ? "yellow" : "teal"}
-            radius="xl"
-            onClick={(e) => {
-              e.stopPropagation();
-              toggleAllDownloadsPause();
-            }}
-            style={{ cursor: "pointer" }}
-          >
-            {isAllPaused ? (
-              <Play size={13} fill="currentColor" />
-            ) : (
-              <Pause size={13} fill="currentColor" />
-            )}
-          </ActionIcon>
-        </Tooltip>
-
-        <Tooltip
-          label={
-            isAllPaused
-              ? `Downloads Paused (${incompleteTorrents.length} items) • Click to open Downloads Manager`
-              : `Downloading (${activeDownloadingTorrents.length || aggregateStats.activeCount} active) • Click to open Downloads Manager`
-          }
-        >
-          <Group
-            gap="xs"
-            onClick={onOpenDownloads}
-            style={{ cursor: "pointer" }}
-          >
-            <Stack gap={2} style={{ width: 100 }}>
-              <Group justify="space-between" align="center" gap={2}>
-                <Text
-                  size="11px"
-                  fw={700}
-                  c={isAllPaused ? "yellow.4" : "teal.4"}
-                  ff="monospace"
-                >
-                  {isAllPaused
-                    ? "Paused"
-                    : `↓ ${aggregateStats.totalDownSpeed || "0 B/s"}`}
-                </Text>
-                <Text size="10px" c="dimmed">
-                  {totalDownloadProgress.toFixed(0)}%
-                </Text>
-              </Group>
-              <Progress
-                value={totalDownloadProgress}
-                color={isAllPaused ? "yellow" : "teal"}
-                size={3}
-                radius="xl"
-                animated={!isAllPaused}
-              />
-            </Stack>
-          </Group>
-        </Tooltip>
-      </Group>
-    </Paper>
+      <Box
+        style={{
+          height: "100%",
+          width: `${Math.min(100, Math.max(4, progress))}%`,
+          backgroundColor: barColor,
+          boxShadow: isActive ? "0 0 8px rgba(32, 201, 151, 0.75)" : "none",
+          transition: "width 250ms ease, background-color 200ms ease",
+        }}
+      />
+    </Box>
   );
 });
 
@@ -295,6 +235,7 @@ function useTaskbarProgressSync() {
     status: ProgressBarStatus;
     progress: number;
   } | null>(null);
+  const lastTrayDownloadsKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
@@ -401,9 +342,21 @@ function useTaskbarProgressSync() {
         })),
       ].slice(0, 5);
 
-      invoke("update_tray_downloads", { downloads: trayDownloadsPayload }).catch(
-        () => {},
+      const trayKey = JSON.stringify(
+        trayDownloadsPayload.map((d) => [
+          d.id,
+          d.title,
+          d.status,
+          Math.round(d.progress),
+          d.speed,
+        ]),
       );
+      if (lastTrayDownloadsKeyRef.current !== trayKey) {
+        lastTrayDownloadsKeyRef.current = trayKey;
+        invoke("update_tray_downloads", { downloads: trayDownloadsPayload }).catch(
+          () => {},
+        );
+      }
     });
 
   return () => {
@@ -427,10 +380,42 @@ export default function Home() {
   }, []);
 
   const [games, setGames] = useState<Game[]>([]);
+  const [isLibraryLoading, setIsLibraryLoading] = useState(true);
+  const { user: authUser, init: initAuth, sendHeartbeat } = useAuthStore();
+  const [isCloudSyncing, setIsCloudSyncing] = useState(false);
+  const [isSocialOpen, setIsSocialOpen] = useState(false);
+  const [socialSidePanel, setSocialSidePanel] = useState<"friends" | "find" | "privacy" | null>(null);
+  const [socialSideTrigger, setSocialSideTrigger] = useState(0);
+
+  useEffect(() => {
+    initAuth();
+  }, [initAuth]);
+
+  const handleCloudSync = useCallback(async () => {
+    if (!authUser || isCloudSyncing) return;
+    setIsCloudSyncing(true);
+    try {
+      const res = await syncCloudLibrary(authUser.id, games);
+      if (res.pulledCount > 0) {
+        setGames(res.games);
+      }
+    } catch (err) {
+      console.warn("Cloud library sync error:", err);
+    } finally {
+      setIsCloudSyncing(false);
+    }
+  }, [authUser, games, isCloudSyncing]);
+
+  useEffect(() => {
+    if (authUser && games.length > 0) {
+      handleCloudSync();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authUser?.id]);
   const [pinnedGameIds, setPinnedGameIds] = useState<string[]>([]);
   const [activeTab, setActiveTab] = useState<ActiveTab>("library");
   const [catalogSource, setCatalogSource] = useState<
-    "all" | "fitgirl" | "steamrip" | "recomp"
+    "all" | "fitgirl" | "steamrip"
   >("all");
   const [catalogAmbientArtwork, setCatalogAmbientArtwork] = useState<string | null>(null);
   const [visitedTabs, setVisitedTabs] = useState<Set<ActiveTab>>(
@@ -451,6 +436,20 @@ export default function Home() {
   >("all");
   const [yearFilter, setYearFilter] = useState<string | null>(null);
   const [notInstalledOnly, setNotInstalledOnly] = useState<boolean>(false);
+  const [showAllCategoriesInSearch, setShowAllCategoriesInSearch] =
+    useState<boolean>(false);
+  const pageConfigsRef = useRef<
+    Record<
+      string,
+      {
+        sortOption: SortOption;
+        genreFilter: string | null;
+        sourceFilter: "all" | "fitgirl" | "steamrip" | "manual";
+        yearFilter: string | null;
+        notInstalledOnly: boolean;
+      }
+    >
+  >({});
   const [hoveredGameId, setHoveredGameId] = useState<string | null>(null);
   const [selectedListGameId, setSelectedListGameId] = useState<string | null>(
     null,
@@ -495,6 +494,7 @@ export default function Home() {
       setSelectedListGameId(savedId);
     }
 
+    let restoredCat: "all" | "favorites" | "installed" | "completed" | "wishlist" = "all";
     const savedCat = localStorage.getItem("fitrepacks_category_filter");
     if (
       savedCat &&
@@ -502,27 +502,49 @@ export default function Home() {
         savedCat,
       )
     ) {
-      setCategoryFilter(savedCat as any);
+      restoredCat = savedCat as any;
+      setCategoryFilter(restoredCat);
     }
 
-    const savedSort = localStorage.getItem("fitrepacks_sort_option");
-    if (
-      savedSort &&
-      [
-        "playtime-desc",
-        "playtime-asc",
-        "recent",
-        "release-desc",
-        "release-asc",
-        "added-desc",
-        "added-asc",
-        "size-desc",
-        "size-asc",
-        "title-asc",
-        "rating-desc",
-      ].includes(savedSort)
-    ) {
-      setSortOption(savedSort as any);
+    const savedPageConfigsRaw = localStorage.getItem("fitrepacks_page_filters_v1");
+    if (savedPageConfigsRaw) {
+      try {
+        const parsed = JSON.parse(savedPageConfigsRaw);
+        if (parsed && typeof parsed === "object") {
+          pageConfigsRef.current = parsed;
+          const catCfg = parsed[restoredCat];
+          if (catCfg) {
+            if (catCfg.sortOption) {setSortOption(catCfg.sortOption);}
+            setGenreFilter(catCfg.genreFilter ?? null);
+            setSourceFilter(catCfg.sourceFilter ?? "all");
+            setYearFilter(catCfg.yearFilter ?? null);
+            setNotInstalledOnly(Boolean(catCfg.notInstalledOnly));
+          }
+        }
+      } catch {
+        // ignore invalid JSON
+      }
+    } else {
+      const savedSort = localStorage.getItem("fitrepacks_sort_option");
+      if (
+        savedSort &&
+        [
+          "playtime-desc",
+          "playtime-asc",
+          "recent",
+          "release-desc",
+          "release-asc",
+          "added-desc",
+          "added-asc",
+          "size-desc",
+          "size-asc",
+          "title-asc",
+          "title-desc",
+          "rating-desc",
+        ].includes(savedSort)
+      ) {
+        setSortOption(savedSort as any);
+      }
     }
 
     const savedTab = localStorage.getItem("fitrepacks_active_tab");
@@ -587,41 +609,144 @@ export default function Home() {
     }
   }, []);
 
-  const handleCategoryFilterChange = useCallback((val: string | null) => {
-    if (!val) {return;}
-    const filter = val as
-      | "all"
-      | "favorites"
-      | "installed"
-      | "completed"
-      | "wishlist";
-    setCategoryFilter(filter);
-    setNotInstalledOnly(false);
-    if (typeof window !== "undefined") {
-      localStorage.setItem("fitrepacks_category_filter", filter);
-    }
-  }, []);
+  const persistCurrentPageConfig = useCallback(
+    (
+      targetPage: string,
+      patch: Partial<{
+        sortOption: SortOption;
+        genreFilter: string | null;
+        sourceFilter: "all" | "fitgirl" | "steamrip" | "manual";
+        yearFilter: string | null;
+        notInstalledOnly: boolean;
+      }>,
+    ) => {
+      const prevCfg = pageConfigsRef.current[targetPage] || {
+        sortOption: "playtime-desc" as SortOption,
+        genreFilter: null,
+        sourceFilter: "all" as const,
+        yearFilter: null,
+        notInstalledOnly: false,
+      };
+      const nextCfg = { ...prevCfg, ...patch };
+      pageConfigsRef.current = {
+        ...pageConfigsRef.current,
+        [targetPage]: nextCfg,
+      };
+      if (typeof window !== "undefined") {
+        localStorage.setItem(
+          "fitrepacks_page_filters_v1",
+          JSON.stringify(pageConfigsRef.current),
+        );
+      }
+    },
+    [],
+  );
+
+  const handleCategoryFilterChange = useCallback(
+    (val: string | null) => {
+      if (!val) {return;}
+      const filter = val as
+        | "all"
+        | "favorites"
+        | "installed"
+        | "completed"
+        | "wishlist";
+      // Save current page's config before switching
+      persistCurrentPageConfig(categoryFilter, {
+        sortOption,
+        genreFilter,
+        sourceFilter,
+        yearFilter,
+        notInstalledOnly,
+      });
+      setCategoryFilter(filter);
+      setShowAllCategoriesInSearch(false);
+
+      // Restore target page's saved sort & filters (or defaults)
+      const targetCfg = pageConfigsRef.current[filter];
+      if (targetCfg) {
+        setSortOption(targetCfg.sortOption || "playtime-desc");
+        setGenreFilter(targetCfg.genreFilter ?? null);
+        setSourceFilter(targetCfg.sourceFilter ?? "all");
+        setYearFilter(targetCfg.yearFilter ?? null);
+        setNotInstalledOnly(Boolean(targetCfg.notInstalledOnly));
+      } else {
+        setSortOption("playtime-desc");
+        setGenreFilter(null);
+        setSourceFilter("all");
+        setYearFilter(null);
+        setNotInstalledOnly(false);
+      }
+
+      if (typeof window !== "undefined") {
+        localStorage.setItem("fitrepacks_category_filter", filter);
+      }
+    },
+    [
+      categoryFilter,
+      sortOption,
+      genreFilter,
+      sourceFilter,
+      yearFilter,
+      notInstalledOnly,
+      persistCurrentPageConfig,
+    ],
+  );
 
   const clearAllFilters = useCallback(() => {
-    setCategoryFilter("all");
     setGenreFilter(null);
     setSourceFilter("all");
     setYearFilter(null);
     setNotInstalledOnly(false);
+    setSortOption("playtime-desc");
     setSearchQuery("");
-    if (typeof window !== "undefined") {
-      localStorage.setItem("fitrepacks_category_filter", "all");
-    }
-  }, []);
+    setShowAllCategoriesInSearch(false);
+    persistCurrentPageConfig(categoryFilter, {
+      sortOption: "playtime-desc",
+      genreFilter: null,
+      sourceFilter: "all",
+      yearFilter: null,
+      notInstalledOnly: false,
+    });
+  }, [categoryFilter, persistCurrentPageConfig]);
 
-  const handleSortOptionChange = useCallback((val: string | null) => {
-    if (!val) {return;}
-    const sort = val as SortOption;
-    setSortOption(sort);
-    if (typeof window !== "undefined") {
-      localStorage.setItem("fitrepacks_sort_option", sort);
-    }
-  }, []);
+  const handleSortOptionChange = useCallback(
+    (val: string | null) => {
+      if (!val) {return;}
+      const sort = val as SortOption;
+      setSortOption(sort);
+      persistCurrentPageConfig(categoryFilter, { sortOption: sort });
+      if (typeof window !== "undefined") {
+        localStorage.setItem("fitrepacks_sort_option", sort);
+      }
+    },
+    [categoryFilter, persistCurrentPageConfig],
+  );
+
+  const handleGenreFilterChange = useCallback(
+    (val: string | null) => {
+      setGenreFilter(val);
+      persistCurrentPageConfig(categoryFilter, { genreFilter: val });
+    },
+    [categoryFilter, persistCurrentPageConfig],
+  );
+
+  const handleSourceFilterChange = useCallback(
+    (val: string | null) => {
+      const next = (val as "all" | "fitgirl" | "steamrip" | "manual") || "all";
+      setSourceFilter(next);
+      persistCurrentPageConfig(categoryFilter, { sourceFilter: next });
+    },
+    [categoryFilter, persistCurrentPageConfig],
+  );
+
+  const handleYearFilterChange = useCallback(
+    (val: string | null) => {
+      setYearFilter(val);
+      persistCurrentPageConfig(categoryFilter, { yearFilter: val });
+    },
+    [categoryFilter, persistCurrentPageConfig],
+  );
 
   const handleTabChange = useCallback((tab: ActiveTab) => {
     setActiveTab(tab);
@@ -653,6 +778,8 @@ export default function Home() {
   const [noUninstallerGame, setNoUninstallerGame] = useState<Game | null>(null);
   const [gameToRemove, setGameToRemove] = useState<Game | null>(null);
   const [isAddOrScanModalOpen, setIsAddOrScanModalOpen] = useState(false);
+  const [droppedPaths, setDroppedPaths] = useState<string[] | null>(null);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [isIgdbSearchOpen, setIsIgdbSearchOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 
@@ -670,6 +797,94 @@ export default function Home() {
 
   // Synchronize overall download progress with Windows Taskbar app icon and Tray Menu
   useTaskbarProgressSync();
+
+  // Handle dragging and dropping game .exe files or folders from Windows Explorer
+  useEffect(() => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+      return;
+    }
+
+    let unlistenWebview: (() => void) | undefined;
+    let unlistenWindow: (() => void) | undefined;
+    let unlistenEnter: (() => void) | undefined;
+    let unlistenLeave: (() => void) | undefined;
+    let unlistenDrop: (() => void) | undefined;
+    let cancelled = false;
+    let lastDropAt = 0;
+
+    const handleDropPaths = (paths: string[] | undefined) => {
+      setIsDraggingFile(false);
+      if (!paths || paths.length === 0) {return;}
+      const now = Date.now();
+      if (now - lastDropAt < 250) {return;}
+      lastDropAt = now;
+      setDroppedPaths(paths);
+      setIsAddOrScanModalOpen(true);
+      getCurrentWindow().setFocus().catch(() => {});
+    };
+
+    import("@tauri-apps/api/webview")
+      .then(({ getCurrentWebview }) =>
+        getCurrentWebview().onDragDropEvent((event) => {
+          if (event.payload.type === "enter" || event.payload.type === "over") {
+            setIsDraggingFile(true);
+          } else if (event.payload.type === "leave") {
+            setIsDraggingFile(false);
+          } else if (event.payload.type === "drop") {
+            handleDropPaths(event.payload.paths);
+          }
+        }),
+      )
+      .then((unlisten) => {
+        if (cancelled) {unlisten();}
+        else {unlistenWebview = unlisten;}
+      })
+      .catch(() => {});
+
+    getCurrentWindow()
+      .onDragDropEvent((event) => {
+        if (event.payload.type === "enter" || event.payload.type === "over") {
+          setIsDraggingFile(true);
+        } else if (event.payload.type === "leave") {
+          setIsDraggingFile(false);
+        } else if (event.payload.type === "drop") {
+          handleDropPaths(event.payload.paths);
+        }
+      })
+      .then((unlisten) => {
+        if (cancelled) {unlisten();}
+        else {unlistenWindow = unlisten;}
+      })
+      .catch(() => {});
+
+    import("@tauri-apps/api/event")
+      .then(async ({ listen }) => {
+        const u1 = await listen("tauri-file-drag-enter", () => setIsDraggingFile(true));
+        const u2 = await listen("tauri-file-drag-leave", () => setIsDraggingFile(false));
+        const u3 = await listen<string[]>("tauri-file-drop", (ev) => {
+          handleDropPaths(ev.payload);
+        });
+        if (cancelled) {
+          u1();
+          u2();
+          u3();
+        } else {
+          unlistenEnter = u1;
+          unlistenLeave = u2;
+          unlistenDrop = u3;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      unlistenWebview?.();
+      unlistenWindow?.();
+      unlistenEnter?.();
+      unlistenLeave?.();
+      unlistenDrop?.();
+    };
+  }, []);
 
   // Check for application updates on startup and whenever window gains focus (throttled)
   useEffect(() => {
@@ -778,6 +993,24 @@ export default function Home() {
   // Global Map Overlay Keyboard and Controller Shortcut Listener
   useOverlayShortcuts({ activeGame });
 
+  // Publish live online & playing status heartbeat to AlsaBase (privacy-masked server-side)
+  useEffect(() => {
+    if (!authUser) return;
+    const payload = activeGame
+      ? {
+          title: activeGame.title,
+          cover: activeGame.coverUrl || "",
+          source: activeGame.source || "manual",
+        }
+      : null;
+
+    sendHeartbeat(payload);
+    const interval = setInterval(() => {
+      sendHeartbeat(payload);
+    }, 60 * 1000);
+    return () => clearInterval(interval);
+  }, [authUser, activeGame, sendHeartbeat]);
+
   useEffect(() => {
     if (typeof window !== "undefined") {
       if (process.env.NODE_ENV === "development") {
@@ -790,22 +1023,72 @@ export default function Home() {
           })
           .catch(() => {});
       }
+      const handleOpenAllMaps = () => {
+        setActiveMapViewer(null);
+        setIsMapsBrowserOpen(true);
+      };
+      window.addEventListener("fitrepacks-open-all-maps", handleOpenAllMaps);
+      return () => {
+        window.removeEventListener("fitrepacks-open-all-maps", handleOpenAllMaps);
+      };
     }
   }, []);
 
   useEffect(() => {
-    setGames(getStoredGames());
-    setPinnedGameIds(getPinnedGameIds());
-    syncTauriLibraryData().then((loaded) => {
-      if (loaded) {
-        setGames(loaded);
+    const detectRunningGame = (gameList: Game[]) => {
+      if (
+        activeGameRef.current ||
+        typeof window === "undefined" ||
+        !("__TAURI_INTERNALS__" in window) ||
+        gameList.length === 0
+      ) {
+        return;
       }
-      resumeActiveDownloadsOnStartup();
-    });
+      const candidates = gameList
+        .filter((g) => Boolean(g.exePath && g.exePath.trim()))
+        .map((g) => ({ id: g.id, exePath: g.exePath as string }));
+      if (candidates.length === 0) {
+        return;
+      }
+      invoke<string | null>("detect_running_library_games", { games: candidates })
+        .then((runningId) => {
+          if (runningId && !activeGameRef.current) {
+            const matched = gameList.find((g) => g.id === runningId);
+            if (matched) {
+              setActiveGame(matched);
+            }
+          }
+        })
+        .catch(() => {});
+    };
+
+    const initialStored = getStoredGames();
+    setGames(initialStored);
+    if (initialStored.length > 0) {
+      setIsLibraryLoading(false);
+      detectRunningGame(initialStored);
+    }
+    setPinnedGameIds(getPinnedGameIds());
+    syncTauriLibraryData()
+      .then((loaded) => {
+        if (loaded) {
+          setGames(loaded);
+          detectRunningGame(loaded);
+        }
+        setIsLibraryLoading(false);
+        resumeActiveDownloadsOnStartup();
+      })
+      .catch(() => {
+        setIsLibraryLoading(false);
+      });
 
     const handleGamesUpdated = () => {
       const stored = getStoredGames();
       setGames([...stored]);
+      if (stored.length > 0) {
+        setIsLibraryLoading(false);
+        detectRunningGame(stored);
+      }
       setSelectedGame((prev) =>
         prev ? stored.find((g) => g.id === prev.id) || null : null,
       );
@@ -819,6 +1102,7 @@ export default function Home() {
       syncTauriLibraryData().then((loaded) => {
         if (loaded && loaded.length > 0) {
           setGames(loaded);
+          detectRunningGame(loaded);
         }
       });
       setPinnedGameIds(getPinnedGameIds());
@@ -829,11 +1113,18 @@ export default function Home() {
         syncTauriLibraryData().then((loaded) => {
           if (loaded) {
             setGames(loaded);
+            detectRunningGame(loaded);
           }
         });
         setPinnedGameIds(getPinnedGameIds());
       }
     };
+
+    const pollInterval = setInterval(() => {
+      if (!activeGameRef.current) {
+        detectRunningGame(getStoredGames());
+      }
+    }, 8000);
 
     window.addEventListener("fitrepacks-games-updated", handleGamesUpdated);
     window.addEventListener("fitrepacks-pinned-updated", handlePinnedUpdated);
@@ -841,6 +1132,7 @@ export default function Home() {
     window.addEventListener("keydown", handleKeyDown);
 
   return () => {
+      clearInterval(pollInterval);
       window.removeEventListener(
         "fitrepacks-games-updated",
         handleGamesUpdated,
@@ -1030,29 +1322,31 @@ export default function Home() {
 
       setActiveGame(game);
 
-      // Update active map overlay target if game has an interactive map
+      // Update active map overlay target for the launched game (even if no MapGenie map exists)
       try {
         const { findMatchingMap, getLastOpenedMapSlug } = await import("../lib/gameMaps");
         const matched = findMatchingMap(game.title, game.id);
-        if (matched) {
-          const gSlug = matched.game_slug || (matched.slug.includes("--") ? matched.slug.split("--")[0] : matched.slug);
-          const gTitle = matched.game_title || game.title;
-          const mLast = getLastOpenedMapSlug(gSlug) || matched.map_slug || "default";
-          if (typeof window !== "undefined") {
-            localStorage.setItem("fitrepacks_active_game_slug", gSlug);
-            localStorage.setItem("fitrepacks_active_game_title", gTitle);
+        const gSlug = matched
+          ? matched.game_slug || (matched.slug.includes("--") ? matched.slug.split("--")[0] : matched.slug)
+          : game.title
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, "-")
+              .replace(/^-+|-+$/g, "") || game.id;
+        const gTitle = matched ? matched.game_title || game.title : game.title;
+        const mLast = matched ? getLastOpenedMapSlug(gSlug) || matched.map_slug || "default" : "default";
+        if (typeof window !== "undefined") {
+          localStorage.setItem("fitrepacks_active_game_slug", gSlug);
+          localStorage.setItem("fitrepacks_active_game_title", gTitle);
+          if (matched) {
             localStorage.setItem("fitrepacks_last_valid_map_game", gSlug);
           }
-          if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-            invoke("set_active_overlay_game", {
-              gameSlug: gSlug,
-              mapSlug: mLast,
-              gameTitle: gTitle,
-            }).catch(() => {});
-          }
-        } else if (typeof window !== "undefined") {
-          localStorage.removeItem("fitrepacks_active_game_slug");
-          localStorage.removeItem("fitrepacks_active_game_title");
+        }
+        if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+          invoke("set_active_overlay_game", {
+            gameSlug: gSlug,
+            mapSlug: mLast,
+            gameTitle: gTitle,
+          }).catch(() => {});
         }
       } catch (_) {}
 
@@ -1469,6 +1763,95 @@ export default function Home() {
     pinnedGameIds,
   ]);
 
+  const allCategorySearchMatches = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q || (categoryFilter === "all" && !notInstalledOnly)) {
+      return [];
+    }
+    const tokens = q
+      .split(/[\s:,\-_/\\|.]+/)
+      .map((t) => t.trim())
+      .filter((t) => t.length > 0);
+    const strippedQ = q.replace(/[^a-z0-9]/g, "");
+
+    return games.filter((g) => {
+      const titleStr = (g.title || "").toLowerCase();
+      const devStr = (g.developer || "").toLowerCase();
+      const genresStr = (g.genres || []).join(" ").toLowerCase();
+      const combined = `${titleStr} ${devStr} ${genresStr}`;
+      const combinedStripped = combined.replace(/[^a-z0-9]/g, "");
+
+      const matchesStripped =
+        Boolean(strippedQ) && combinedStripped.includes(strippedQ);
+      const matchesAllTokens =
+        tokens.length > 0 &&
+        tokens.every((token) => combined.includes(token));
+      if (!matchesStripped && !matchesAllTokens) {return false;}
+
+      if (genreFilter && (!g.genres || !g.genres.includes(genreFilter))) {
+        return false;
+      }
+      if (sourceFilter !== "all") {
+        if (sourceFilter === "fitgirl" && !g.linkedFitgirlUrl && g.source !== "fitgirl") {
+          return false;
+        }
+        if (sourceFilter === "steamrip" && !g.linkedSteamripUrl && g.source !== "steamrip") {
+          return false;
+        }
+        if (
+          sourceFilter === "manual" &&
+          (g.linkedFitgirlUrl ||
+            g.linkedSteamripUrl ||
+            g.source === "fitgirl" ||
+            g.source === "steamrip")
+        ) {
+          return false;
+        }
+      }
+      if (yearFilter) {
+        const gameYear = g.releaseYear
+          ? String(g.releaseYear)
+          : g.releaseDate
+            ? String(new Date(g.releaseDate).getFullYear())
+            : null;
+        if (gameYear !== yearFilter) {return false;}
+      }
+      const isAdultSelectedInSearch = ADULT_KEYWORDS.some((kw) => q.includes(kw));
+      if (!isAdultSelectedInSearch && isAdultContent(g.genres, g.tags, g.title)) {
+        return false;
+      }
+      return true;
+    });
+  }, [games, searchQuery, categoryFilter, notInstalledOnly, genreFilter, sourceFilter, yearFilter]);
+
+  const segmentedSearchCategories = useMemo(() => {
+    if (!showAllCategoriesInSearch || allCategorySearchMatches.length === 0) {
+      return [];
+    }
+    const installed = allCategorySearchMatches.filter((g) => Boolean(g.isInstalled));
+    const wishlist = allCategorySearchMatches.filter((g) => Boolean(g.isWishlisted));
+    const completed = allCategorySearchMatches.filter((g) => Boolean(g.isCompleted));
+    const favorites = allCategorySearchMatches.filter((g) => Boolean(g.isFavorite));
+    const other = allCategorySearchMatches.filter(
+      (g) => !g.isInstalled && !g.isWishlisted && !g.isCompleted && !g.isFavorite,
+    );
+
+    const segments = [
+      { id: "installed", label: "Installed", color: "blue", items: installed },
+      { id: "wishlist", label: "Wishlist", color: "orange", items: wishlist },
+      { id: "completed", label: "Completed", color: "teal", items: completed },
+      { id: "favorites", label: "Favorites", color: "yellow", items: favorites },
+      { id: "other", label: "Other Library Games", color: "gray", items: other },
+    ];
+    return segments.filter((s) => s.items.length > 0);
+  }, [showAllCategoriesInSearch, allCategorySearchMatches]);
+
+  const otherCategoriesMatchCount = useMemo(() => {
+    if (allCategorySearchMatches.length === 0) {return 0;}
+    const visibleIds = new Set(filteredGames.map((g) => g.id));
+    return allCategorySearchMatches.filter((g) => !visibleIds.has(g.id)).length;
+  }, [allCategorySearchMatches, filteredGames]);
+
   const categoryCounts = useMemo(() => {
     let installed = 0;
     let notInstalled = 0;
@@ -1591,11 +1974,9 @@ export default function Home() {
       : activeTab === "repacks"
         ? catalogSource === "all"
           ? "Search all catalog sources..."
-          : catalogSource === "recomp"
-            ? "Search Recomp catalog..."
-            : catalogSource === "steamrip"
-              ? "Search SteamRIP games..."
-              : "Search FitGirl repacks..."
+          : catalogSource === "steamrip"
+            ? "Search SteamRIP games..."
+            : "Search FitGirl repacks..."
         : activeTab === "analytics"
           ? "Search analytics..."
           : "Search...";
@@ -1801,14 +2182,16 @@ export default function Home() {
             height: 52,
           }}
         >
-          <Group
-            h="100%"
-            justify="space-between"
-            align="center"
-            gap={0}
-            wrap="nowrap"
+          <Box
             data-tauri-drag-region
-            style={{ width: "100%", height: "100%", position: "relative" }}
+            style={{
+              width: "100%",
+              height: "100%",
+              display: "grid",
+              gridTemplateColumns: "1fr auto 1fr",
+              alignItems: "center",
+              gap: 8,
+            }}
           >
             {/* Header Left: Brand + Search + Category Panel Toggle + Quick Filter Icons */}
             <Group
@@ -1817,7 +2200,7 @@ export default function Home() {
               data-tauri-drag-region
               align="center"
               wrap="nowrap"
-              style={{ minWidth: 0 }}
+              style={{ minWidth: 0, justifySelf: "start" }}
             >
               <Group
                 gap={8}
@@ -1934,7 +2317,7 @@ export default function Home() {
 
             </Group>
 
-            {/* Header Center: Top Navigation Pills (Centered & Fixed Position) */}
+            {/* Header Center: Top Navigation Pills (Centered, Non-Overlapping) */}
             <Group
               gap={3}
               p={3}
@@ -1943,9 +2326,7 @@ export default function Home() {
               style={{
                 borderRadius: 10,
                 flexShrink: 0,
-                position: "absolute",
-                left: "50%",
-                transform: "translateX(-50%)",
+                justifySelf: "center",
                 zIndex: 2,
               }}
             >
@@ -1969,6 +2350,8 @@ export default function Home() {
                         px={10}
                         py={4}
                         style={{
+                          position: "relative",
+                          overflow: "hidden",
                           borderRadius: 7,
                           display: "inline-flex",
                           alignItems: "center",
@@ -2001,6 +2384,7 @@ export default function Home() {
                             {item.badge}
                           </Badge>
                         )}
+                        {item.id === "downloads" && <DownloadsNavProgressBar />}
                       </UnstyledButton>
                     </Tooltip>
                   );
@@ -2013,13 +2397,9 @@ export default function Home() {
               h="100%"
               align="center"
               wrap="nowrap"
-              style={{ height: "100%", flexShrink: 0 }}
+              style={{ height: "100%", flexShrink: 0, justifySelf: "end" }}
               data-tauri-drag-region
             >
-              <HeaderDownloadProgress
-                onOpenDownloads={() => handleTabChange("downloads")}
-              />
-
               {activeTab === "library" && (
                 <Group gap={5} wrap="nowrap">
                   <Tooltip label="Find Game on IGDB" withArrow>
@@ -2094,6 +2474,37 @@ export default function Home() {
                   </span>
                 </ActionIcon>
               </Tooltip>
+
+              <Tooltip label="Friends, Chat & Privacy" withArrow>
+                <ActionIcon
+                  variant="subtle"
+                  color="brandCyan"
+                  onClick={() => {
+                    setSocialSidePanel(null);
+                    setSocialSideTrigger((t) => t + 1);
+                    setIsSocialOpen(true);
+                  }}
+                  size="sm"
+                  radius="md"
+                >
+                  <Users size={15} />
+                </ActionIcon>
+              </Tooltip>
+
+              <UserMenu
+                onOpenSocial={() => {
+                  setSocialSidePanel(null);
+                  setSocialSideTrigger((t) => t + 1);
+                  setIsSocialOpen(true);
+                }}
+                onOpenPrivacy={() => {
+                  setSocialSidePanel("privacy");
+                  setSocialSideTrigger((t) => t + 1);
+                  setIsSocialOpen(true);
+                }}
+                onSyncCloud={handleCloudSync}
+                isSyncing={isCloudSyncing}
+              />
 
               <Tooltip label="Settings & Download Path" withArrow>
                 <ActionIcon
@@ -2170,7 +2581,7 @@ export default function Home() {
                 </Tooltip>
               </Group>
             </Group>
-          </Group>
+          </Box>
         </AppShell.Header>
 
         <AppShell.Main
@@ -2217,11 +2628,92 @@ export default function Home() {
                 }}
               >
                 <ScrollArea style={{ flex: 1 }} p="xs" type="hover">
-                  {filteredGames.length === 0 ? (
+                  {Boolean(searchQuery.trim()) &&
+                    (categoryFilter !== "all" || notInstalledOnly) &&
+                    (otherCategoriesMatchCount > 0 || showAllCategoriesInSearch) && (
+                      <Button
+                        fullWidth
+                        mb="xs"
+                        size="xs"
+                        variant={showAllCategoriesInSearch ? "filled" : "light"}
+                        color="teal"
+                        onClick={() =>
+                          setShowAllCategoriesInSearch((prev) => !prev)
+                        }
+                      >
+                        {showAllCategoriesInSearch
+                          ? `Back to ${categoryFilter === "all" ? "Filtered" : categoryFilter}`
+                          : `Show All Categories (${otherCategoriesMatchCount} more)`}
+                      </Button>
+                    )}
+
+                  {showAllCategoriesInSearch &&
+                  segmentedSearchCategories.length > 0 ? (
+                    <Stack gap="sm">
+                      {segmentedSearchCategories.map((seg) => (
+                        <Box
+                          key={seg.id}
+                          p={8}
+                          style={{
+                            border: "1px solid rgba(255, 255, 255, 0.14)",
+                            borderRadius: 10,
+                            background: "rgba(255, 255, 255, 0.02)",
+                          }}
+                        >
+                          <Group justify="space-between" mb={6}>
+                            <Text size="xs" fw={700} tt="uppercase" c={seg.color}>
+                              {seg.label}
+                            </Text>
+                            <Badge size="xs" variant="light" color={seg.color}>
+                              {seg.items.length}
+                            </Badge>
+                          </Group>
+                          <Stack gap={2}>
+                            {seg.items.map((g) => {
+                              const isSelected = activeListGame?.id === g.id;
+                              return (
+                                <Group
+                                  key={`${seg.id}-${g.id}`}
+                                  px={8}
+                                  py={5}
+                                  gap="xs"
+                                  wrap="nowrap"
+                                  className={`fusionx-list-row ${isSelected ? "is-selected" : ""}`}
+                                  onClick={() => handleSelectGame(g.id)}
+                                  onDoubleClick={() => handleLaunchGame(g)}
+                                >
+                                  <Image
+                                    src={g.iconUrl || g.coverUrl}
+                                    alt={g.title}
+                                    w={20}
+                                    h={20}
+                                    radius={4}
+                                    fit="cover"
+                                  />
+                                  <Text size="xs" truncate style={{ flex: 1 }}>
+                                    {g.title}
+                                  </Text>
+                                </Group>
+                              );
+                            })}
+                          </Stack>
+                        </Box>
+                      ))}
+                    </Stack>
+                  ) : filteredGames.length === 0 ? (
                     <Center p="xl">
-                      <Text size="xs" c="dimmed" ta="center">
-                        No games match your filters.
-                      </Text>
+                      {isLibraryLoading && games.length === 0 ? (
+                        <Stack align="center" gap="xs">
+                          <Loader size="xs" color="blue" />
+                          <Text size="xs" c="dimmed" ta="center">
+                            Loading library...
+                          </Text>
+                        </Stack>
+                      ) : (
+                        <Text size="xs" c="dimmed" ta="center">
+                          No games match your filters.
+                        </Text>
+                      )}
                     </Center>
                   ) : viewMode === "list" ? (
                     <Stack gap={2}>
@@ -2426,13 +2918,106 @@ export default function Home() {
                 <>
                   <ScrollArea h="100%" type="auto">
                     <Box p={{ base: "md", lg: "xl" }} pb={88}>
-                      {filteredGames.length > 0 ? (
+                      {Boolean(searchQuery.trim()) &&
+                        (categoryFilter !== "all" || notInstalledOnly) &&
+                        (otherCategoriesMatchCount > 0 || showAllCategoriesInSearch) && (
+                          <Group
+                            justify="space-between"
+                            align="center"
+                            mb="md"
+                            p="xs"
+                            px="md"
+                            style={{
+                              borderRadius: 10,
+                              border: "1px solid rgba(255, 255, 255, 0.12)",
+                              background: "rgba(255, 255, 255, 0.04)",
+                            }}
+                          >
+                            <Text size="xs" c="dimmed">
+                              {showAllCategoriesInSearch
+                                ? `Showing matches for "${searchQuery.trim()}" across all library categories`
+                                : `${otherCategoriesMatchCount} more ${otherCategoriesMatchCount === 1 ? "match" : "matches"} found in other categories (Wishlist, Completed, etc.)`}
+                            </Text>
+                            <Button
+                              size="xs"
+                              variant={showAllCategoriesInSearch ? "filled" : "light"}
+                              color="teal"
+                              onClick={() =>
+                                setShowAllCategoriesInSearch((prev) => !prev)
+                              }
+                            >
+                              {showAllCategoriesInSearch
+                                ? `Back to ${categoryFilter === "all" ? "Filtered" : categoryFilter}`
+                                : "Show All Categories"}
+                            </Button>
+                          </Group>
+                        )}
+
+                      {showAllCategoriesInSearch &&
+                      segmentedSearchCategories.length > 0 ? (
+                        <Stack gap="lg">
+                          {segmentedSearchCategories.map((seg) => (
+                            <Box
+                              key={seg.id}
+                              p="md"
+                              style={{
+                                border: "1px solid rgba(255, 255, 255, 0.16)",
+                                borderRadius: 14,
+                                background: "rgba(255, 255, 255, 0.025)",
+                              }}
+                            >
+                              <Group justify="space-between" align="center" mb="sm">
+                                <Group gap="xs">
+                                  <Text size="sm" fw={700} tt="uppercase" c={seg.color}>
+                                    {seg.label}
+                                  </Text>
+                                  <Badge size="sm" variant="light" color={seg.color}>
+                                    {seg.items.length}
+                                  </Badge>
+                                </Group>
+                              </Group>
+                              <Box
+                                className="library-grid-container"
+                                style={{
+                                  display: "grid",
+                                  gridTemplateColumns: `repeat(auto-fill, minmax(${fullGridZoom}px, 1fr))`,
+                                  gap: 14,
+                                  paddingTop: 8,
+                                  paddingBottom: 8,
+                                }}
+                              >
+                                {seg.items.map((game) => (
+                                  <GameCard
+                                    key={`${seg.id}-${game.id}`}
+                                    game={game}
+                                    isPlaying={activeGame?.id === game.id}
+                                    isAnyGameRunning={activeGame !== null}
+                                    isPinned={pinnedGameIds.includes(game.id)}
+                                    onTogglePin={handleTogglePin}
+                                    onLaunch={handleLaunchGame}
+                                    onOpenDetails={handleOpenDetails}
+                                    onEdit={handleOpenEditModal}
+                                    onToggleFavorite={handleToggleFavorite}
+                                    onToggleCompleted={handleToggleCompleted}
+                                    onStatusChange={handleStatusChange}
+                                    onDelete={handleRemoveFromList}
+                                    onUninstall={handleUninstallGame}
+                                    onHoverGame={(g) => setHoveredGameId(g?.id || null)}
+                                  />
+                                ))}
+                              </Box>
+                            </Box>
+                          ))}
+                        </Stack>
+                      ) : filteredGames.length > 0 ? (
                         <Box
                           className="library-grid-container"
                           style={{
                             display: "grid",
                             gridTemplateColumns: `repeat(auto-fill, minmax(${fullGridZoom}px, 1fr))`,
                             gap: 14,
+                            paddingTop: 8,
+                            paddingBottom: 8,
                           }}
                         >
                           {filteredGames.map((game) => (
@@ -2450,6 +3035,7 @@ export default function Home() {
                               onToggleCompleted={handleToggleCompleted}
                               onStatusChange={handleStatusChange}
                               onDelete={handleRemoveFromList}
+                              onUninstall={handleUninstallGame}
                               onHoverGame={(g) => setHoveredGameId(g?.id || null)}
                             />
                           ))}
@@ -2534,9 +3120,18 @@ export default function Home() {
                       border: "1px solid rgba(255, 255, 255, 0.08)",
                     }}
                   >
-                    <Text size="sm" c="dimmed">
-                      Select a game from the list or add one to get started.
-                    </Text>
+                    {isLibraryLoading && games.length === 0 ? (
+                      <Stack align="center" gap="sm">
+                        <Loader size="md" color="blue" />
+                        <Text size="sm" c="dimmed">
+                          Loading your library...
+                        </Text>
+                      </Stack>
+                    ) : (
+                      <Text size="sm" c="dimmed">
+                        Select a game from the list or add one to get started.
+                      </Text>
+                    )}
                   </Paper>
                 </Center>
               )}
@@ -2605,6 +3200,9 @@ export default function Home() {
                 <ScrollArea style={{ flex: 1 }} p="sm" type="hover">
                   <Stack gap="sm">
                     <Stack gap={6}>
+                      <Badge size="xs" variant="light" color="teal" mb={4}>
+                        Page: {categoryFilter.toUpperCase()} (Custom Sort & Filters)
+                      </Badge>
                       <Checkbox
                         size="xs"
                         label={`Installed (${categoryCounts.installed})`}
@@ -2622,6 +3220,9 @@ export default function Home() {
                         onChange={(e) => {
                           const checked = e.currentTarget.checked;
                           setNotInstalledOnly(checked);
+                          persistCurrentPageConfig(categoryFilter, {
+                            notInstalledOnly: checked,
+                          });
                           if (checked) {setCategoryFilter("all");}
                         }}
                       />
@@ -2691,7 +3292,7 @@ export default function Home() {
                       clearable
                       searchable
                       value={genreFilter}
-                      onChange={setGenreFilter}
+                      onChange={handleGenreFilterChange}
                       data={availableGenres.map((g) => ({
                         label: `${g.name} (${g.count})`,
                         value: g.name,
@@ -2704,9 +3305,7 @@ export default function Home() {
                       radius="md"
                       styles={glassSelectStyles}
                       value={sourceFilter}
-                      onChange={(val) =>
-                        setSourceFilter((val as any) || "all")
-                      }
+                      onChange={handleSourceFilterChange}
                       data={[
                         { label: "All Sources", value: "all" },
                         { label: "FitGirl Repacks", value: "fitgirl" },
@@ -2723,7 +3322,7 @@ export default function Home() {
                       placeholder="Any year"
                       clearable
                       value={yearFilter}
-                      onChange={setYearFilter}
+                      onChange={handleYearFilterChange}
                       data={availableYears}
                     />
                   </Stack>
@@ -2790,6 +3389,44 @@ export default function Home() {
           </Box>
         )}
       </AppShell.Main>
+
+      {/* Social, Friends, Chat & Privacy Drawer */}
+      <Drawer
+        opened={isSocialOpen}
+        onClose={() => setIsSocialOpen(false)}
+        position="right"
+        size="min(560px, 95vw)"
+        title="Community & Friend Chat"
+        overlayProps={{ backgroundOpacity: 0.45, blur: 4 }}
+        styles={{
+          content: {
+            backgroundColor: isDark ? "#0b0c0f" : "#ffffff",
+            borderLeft: isDark
+              ? "1px solid rgba(255, 255, 255, 0.1)"
+              : "1px solid rgba(15, 23, 42, 0.09)",
+            display: "flex",
+            flexDirection: "column",
+          },
+          header: {
+            backgroundColor: isDark ? "#0b0c0f" : "#ffffff",
+            borderBottom: isDark
+              ? "1px solid rgba(255, 255, 255, 0.08)"
+              : "1px solid rgba(15, 23, 42, 0.08)",
+          },
+          body: {
+            flex: 1,
+            minHeight: 0,
+            display: "flex",
+            flexDirection: "column",
+            paddingTop: 12,
+          },
+        }}
+      >
+        <SocialView
+          initialSidePanel={socialSidePanel}
+          sidePanelTrigger={socialSideTrigger}
+        />
+      </Drawer>
 
       {/* Modals */}
 
@@ -2966,9 +3603,13 @@ export default function Home() {
       {isAddOrScanModalOpen && (
         <AddOrScanGameModal
           opened={isAddOrScanModalOpen}
-          onClose={() => setIsAddOrScanModalOpen(false)}
+          onClose={() => {
+            setIsAddOrScanModalOpen(false);
+            setDroppedPaths(null);
+          }}
           onAddGame={handleAddSingleGame}
           onImportGames={handleImportGames}
+          initialDroppedPaths={droppedPaths}
         />
       )}
 
@@ -3019,6 +3660,48 @@ export default function Home() {
           opened={isBoosterOpen}
           onClose={() => setIsBoosterOpen(false)}
         />
+      )}
+
+      {isDraggingFile && (
+        <Box
+          pos="fixed"
+          inset={0}
+          style={{
+            zIndex: 9999,
+            backgroundColor: "rgba(9, 11, 17, 0.78)",
+            backdropFilter: "blur(8px)",
+            pointerEvents: "none",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 32,
+          }}
+        >
+          <Paper
+            p="xl"
+            radius="lg"
+            bg="dark.8"
+            style={{
+              border: "2px dashed rgba(59, 130, 246, 0.8)",
+              boxShadow: "0 20px 50px rgba(0, 0, 0, 0.6)",
+              maxWidth: 440,
+              width: "100%",
+              textAlign: "center",
+            }}
+          >
+            <Stack align="center" gap="sm">
+              <ThemeIcon size={56} radius="xl" variant="light" color="blue">
+                <Plus size={28} />
+              </ThemeIcon>
+              <Title order={4} c="white">
+                Drop Game .exe or Folder
+              </Title>
+              <Text size="sm" c="dimmed">
+                Release to scan and add to your library
+              </Text>
+            </Stack>
+          </Paper>
+        </Box>
       )}
     </AppShell>
     </>
