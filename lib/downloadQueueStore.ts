@@ -256,6 +256,13 @@ interface DownloadQueueState {
       eta: string;
       peers: number;
       file_progress_bytes?: number[];
+      files?: Array<{
+        name: string;
+        path: string;
+        bytes: number;
+        size: string;
+        included: boolean;
+      }>;
     }>;
   }) => void;
 }
@@ -579,10 +586,10 @@ export const useDownloadQueueStore = create<DownloadQueueState>()(
             const downloadedBytes = liveMatch.downloaded_bytes ?? 0;
             const totalBytes = liveMatch.total_bytes ?? 0;
             const isFullyFinished =
-              liveMatch.status === "completed" ||
-              (liveMatch.progress_percent >= 100 &&
-                totalBytes > 0 &&
-                downloadedBytes >= totalBytes);
+              totalBytes > 0 &&
+              downloadedBytes >= totalBytes &&
+              (liveMatch.status === "completed" ||
+                liveMatch.progress_percent >= 100);
 
             // Preserve explicit queued/error state unless finished
             if (dl.status === "queued" && !isFullyFinished) {
@@ -614,10 +621,41 @@ export const useDownloadQueueStore = create<DownloadQueueState>()(
 
             const nextProgress = Math.min(100, Math.max(0, liveMatch.progress_percent));
             const nextEta = isRehashing ? "Rehashing / Checking..." : liveMatch.eta;
+            const nextSize =
+              totalBytes > 0 && liveMatch.total_formatted
+                ? liveMatch.total_formatted
+                : dl.size;
 
-            // Skip work if nothing meaningful changed for this item
+            // Reconcile file list with live torrent metadata when missing, stale, or estimated
             let filesChanged = false;
-            const updatedFiles = dl.files?.map((file, idx) => {
+            let sourceFiles = dl.files;
+            const liveFiles = liveMatch.files;
+            if (liveFiles && liveFiles.length > 0) {
+              const needsFileSync =
+                !sourceFiles ||
+                sourceFiles.length !== liveFiles.length ||
+                sourceFiles.some(
+                  (f, i) =>
+                    typeof f.bytes !== "number" ||
+                    f.name !== liveFiles[i]?.name,
+                );
+              if (needsFileSync) {
+                filesChanged = true;
+                sourceFiles = liveFiles.map((lf, idx) => ({
+                  id: `real-f-${idx + 1}`,
+                  name: lf.name,
+                  url: lf.path || lf.name,
+                  size: lf.size,
+                  bytes: lf.bytes,
+                  status: lf.included ? ("pending" as const) : ("skipped" as const),
+                  isOptional: !lf.included,
+                  isSelected: lf.included,
+                  order: idx + 1,
+                }));
+              }
+            }
+
+            const updatedFiles = sourceFiles?.map((file, idx) => {
               if (!file.isSelected) {
                 if (
                   file.status === "skipped" &&
@@ -657,20 +695,20 @@ export const useDownloadQueueStore = create<DownloadQueueState>()(
                     : remainingBytes;
               }
 
-              const fileTotalBytes = file.bytes || 0;
+              const fileTotalBytes = file.bytes ?? 0;
               let fileProgressPct = 0;
               if (fileTotalBytes > 0) {
                 fileProgressPct = Math.min(
                   100,
                   (fileDownloadedBytes / fileTotalBytes) * 100,
                 );
-              } else if (liveMatch.progress_percent >= 100) {
+              } else if (isFullyFinished && file.bytes === 0) {
                 fileProgressPct = 100;
               }
 
               const isFileCompleted =
-                fileProgressPct >= 100 ||
-                (fileTotalBytes > 0 && fileDownloadedBytes >= fileTotalBytes);
+                (fileTotalBytes > 0 && fileDownloadedBytes >= fileTotalBytes) ||
+                (isFullyFinished && file.bytes === 0);
 
               const fileStatus = isFileCompleted
                 ? ("completed" as const)
@@ -709,6 +747,7 @@ export const useDownloadQueueStore = create<DownloadQueueState>()(
               dl.uploadSpeed === liveMatch.upload_speed_formatted &&
               dl.eta === nextEta &&
               dl.downloaded === liveMatch.downloaded_formatted &&
+              dl.size === nextSize &&
               dl.status === currentStatus &&
               dl.peers === liveMatch.peers
             ) {
@@ -724,6 +763,7 @@ export const useDownloadQueueStore = create<DownloadQueueState>()(
               uploadSpeed: liveMatch.upload_speed_formatted,
               eta: nextEta,
               downloaded: liveMatch.downloaded_formatted,
+              size: nextSize,
               status: currentStatus,
               peers: liveMatch.peers,
               files: filesChanged ? updatedFiles : dl.files,

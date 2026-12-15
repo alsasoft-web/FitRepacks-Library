@@ -720,7 +720,7 @@ export const DownloadsView: React.FC = () => {
                     </Group>
 
                     <Group gap="xs">
-                      {item.kind !== "direct" && (item.status === "completed" || item.progress >= 100) && (
+                      {item.kind !== "direct" && item.status === "completed" && (
                         <Tooltip label="Detect setup.exe, launch installer, and auto-add to Library via desktop shortcut watcher">
                           <Button
                             size="xs"

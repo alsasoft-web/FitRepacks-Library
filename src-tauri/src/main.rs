@@ -1384,6 +1384,15 @@ async fn set_torrent_speed_limits(
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct TorrentLiveFile {
+    pub name: String,
+    pub path: String,
+    pub bytes: u64,
+    pub size: String,
+    pub included: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct TorrentLiveStats {
     pub info_hash: String,
     pub name: String,
@@ -1400,6 +1409,7 @@ pub struct TorrentLiveStats {
     pub eta: String,
     pub peers: usize,
     pub file_progress_bytes: Vec<u64>,
+    pub files: Vec<TorrentLiveFile>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -1635,6 +1645,7 @@ async fn get_all_torrent_stats() -> Result<AggregateBandwidthStats, String> {
                 let peers = stats.live.as_ref().map(|l| l.snapshot.peer_stats.live).unwrap_or(0);
 
                 let is_initializing = matches!(stats.state, librqbit::TorrentStatsState::Initializing);
+                let is_finished = total > 0 && (stats.finished || downloaded >= total);
 
                 let eta = if is_initializing {
                     "Rehashing / Checking...".to_string()
@@ -1648,7 +1659,7 @@ async fn get_all_torrent_stats() -> Result<AggregateBandwidthStats, String> {
                     } else {
                         format!("{}s", rem_secs)
                     }
-                } else if stats.finished || progress_percent >= 100.0 {
+                } else if is_finished {
                     "Completed".to_string()
                 } else {
                     "Connecting...".to_string()
@@ -1659,13 +1670,43 @@ async fn get_all_torrent_stats() -> Result<AggregateBandwidthStats, String> {
                     librqbit::TorrentStatsState::Paused => "paused".to_string(),
                     librqbit::TorrentStatsState::Error => "error".to_string(),
                     librqbit::TorrentStatsState::Live => {
-                        if stats.finished || progress_percent >= 100.0 {
+                        if is_finished {
                             "completed".to_string()
                         } else {
                             "downloading".to_string()
                         }
                     }
                 };
+
+                let only_files = handle.only_files();
+                let live_files: Vec<TorrentLiveFile> = handle
+                    .with_metadata(|meta| {
+                        meta.file_infos
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, fi)| {
+                                let path_str = fi.relative_filename.to_string_lossy().replace('\\', "/");
+                                let name_str = fi
+                                    .relative_filename
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| path_str.clone());
+                                let included = only_files
+                                    .as_ref()
+                                    .map(|list| list.contains(&idx))
+                                    .unwrap_or(true);
+                                TorrentLiveFile {
+                                    name: name_str,
+                                    path: path_str,
+                                    bytes: fi.len,
+                                    size: format_bytes_to_str(fi.len),
+                                    included,
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
 
                 // let fetched_bytes = stats.live.as_ref().map(|l| l.snapshot.fetched_bytes).unwrap_or(0);
                 
@@ -1701,6 +1742,7 @@ async fn get_all_torrent_stats() -> Result<AggregateBandwidthStats, String> {
                     eta,
                     peers,
                     file_progress_bytes: stats.file_progress.clone(),
+                    files: live_files,
                 });
             }
             list
