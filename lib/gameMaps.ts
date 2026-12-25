@@ -161,6 +161,21 @@ export async function requestMapGenieVerification(url?: string): Promise<boolean
   return inFlightVerifyPromise;
 }
 
+async function fetchWithTimeout(
+  fetchFn: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>,
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 15000,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetchFn(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function extractCaptchaUrl(err: unknown): string | null {
   const msg = typeof err === "string" ? err : err instanceof Error ? err.message : String(err || "");
   const idx = msg.indexOf("MAPGENIE_CAPTCHA_REQUIRED:");
@@ -198,7 +213,7 @@ export async function fetchRawMapGenieGames(promptCaptcha = false): Promise<MapG
 
     try {
       const { fetch: tauriFetch } = await import("@tauri-apps/plugin-http");
-      const res = await tauriFetch("https://mapgenie.io/api/v1/games", {
+      const res = await fetchWithTimeout(tauriFetch, "https://mapgenie.io/api/v1/games", {
         headers: {
           "Accept": "application/json",
           "Referer": "https://mapgenie.io/",
@@ -241,7 +256,7 @@ export async function fetchRawMapGenieMapFull(mapId: number | string): Promise<a
       if (!result && !captchaUrl) {
         try {
           const { fetch: tauriFetch } = await import("@tauri-apps/plugin-http");
-          let res = await tauriFetch(`https://mapgenie.io/api/v1/maps/${mapId}/data`, {
+          let res = await fetchWithTimeout(tauriFetch, `https://mapgenie.io/api/v1/maps/${mapId}/data`, {
             headers: {
               "Accept": "application/json",
               "Referer": "https://mapgenie.io/",
@@ -249,7 +264,7 @@ export async function fetchRawMapGenieMapFull(mapId: number | string): Promise<a
             },
           });
           if (!res.ok) {
-            res = await tauriFetch(`https://mapgenie.io/api/v1/maps/${mapId}/full`, {
+            res = await fetchWithTimeout(tauriFetch, `https://mapgenie.io/api/v1/maps/${mapId}/full`, {
               headers: {
                 "Accept": "application/json",
                 "Referer": "https://mapgenie.io/",
@@ -264,11 +279,11 @@ export async function fetchRawMapGenieMapFull(mapId: number | string): Promise<a
   }
 
   if (!result && !isTauri()) {
-    let res = await fetch(`https://mapgenie.io/api/v1/maps/${mapId}/data`, {
+    let res = await fetchWithTimeout(fetch, `https://mapgenie.io/api/v1/maps/${mapId}/data`, {
       headers: { "Accept": "application/json", "Referer": "https://mapgenie.io/" },
     });
     if (!res.ok) {
-      res = await fetch(`https://mapgenie.io/api/v1/maps/${mapId}/full`, {
+      res = await fetchWithTimeout(fetch, `https://mapgenie.io/api/v1/maps/${mapId}/full`, {
         headers: { "Accept": "application/json", "Referer": "https://mapgenie.io/" },
       });
     }
@@ -304,7 +319,7 @@ export async function fetchRawMapGenieHtml(gameSlug: string, mapSlug: string): P
       if (!html && !captchaUrl) {
         try {
           const { fetch: tauriFetch } = await import("@tauri-apps/plugin-http");
-          const res = await tauriFetch(`https://mapgenie.io/${gameSlug}/maps/${mapSlug}`, {
+          const res = await fetchWithTimeout(tauriFetch, `https://mapgenie.io/${gameSlug}/maps/${mapSlug}`, {
             headers: {
               "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
               "Referer": "https://mapgenie.io/",
@@ -322,7 +337,7 @@ export async function fetchRawMapGenieHtml(gameSlug: string, mapSlug: string): P
 
   if (!html && !isTauri()) {
     try {
-      const res = await fetch(`https://mapgenie.io/${gameSlug}/maps/${mapSlug}`, {
+      const res = await fetchWithTimeout(fetch, `https://mapgenie.io/${gameSlug}/maps/${mapSlug}`, {
         headers: { "Accept": "text/html,*/*", "Referer": "https://mapgenie.io/" },
       });
       if (res.ok) {html = await res.text();}
@@ -374,12 +389,12 @@ export async function loadMapsFromMapGenie(
       if (isTauri()) {
         try {
           const { fetch: tauriFetch } = await import("@tauri-apps/plugin-http");
-          res = await tauriFetch(url, { method: "GET", headers: { Accept: "application/json" } });
+          res = await fetchWithTimeout(tauriFetch, url, { method: "GET", headers: { Accept: "application/json" } });
         } catch {
-          res = await fetch(url, { headers: { Accept: "application/json" } });
+          res = await fetchWithTimeout(fetch, url, { headers: { Accept: "application/json" } });
         }
       } else {
-        res = await fetch(url, { headers: { Accept: "application/json" } });
+        res = await fetchWithTimeout(fetch, url, { headers: { Accept: "application/json" } });
       }
       if (!res.ok) {
         throw new Error(`AlsaBase catalog HTTP ${res.status}`);

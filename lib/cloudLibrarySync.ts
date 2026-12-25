@@ -19,6 +19,111 @@ function normalizeTitle(t: string): string {
   return t.trim().toLowerCase().replace(/\s+/g, " ");
 }
 
+const PENDING_CLOUD_DELETES_KEY = "fitrepacks_pending_cloud_deletes_v1";
+
+interface PendingCloudDelete {
+  id: string;
+  title: string;
+  deletedAt: number;
+}
+
+function getPendingCloudDeletes(): PendingCloudDelete[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = localStorage.getItem(PENDING_CLOUD_DELETES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function savePendingCloudDeletes(items: PendingCloudDelete[]): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(PENDING_CLOUD_DELETES_KEY, JSON.stringify(items));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function matchesPendingDelete(
+  pending: PendingCloudDelete,
+  id: string,
+  title: string,
+): boolean {
+  if (id && pending.id && pending.id === id) return true;
+  const normP = normalizeTitle(pending.title || "");
+  const normT = normalizeTitle(title || "");
+  return Boolean(normP && normT && normP === normT);
+}
+
+/** Clear a pending cloud delete when a user explicitly re-adds the game locally. */
+export function clearPendingCloudDelete(id: string, title?: string): void {
+  const existing = getPendingCloudDeletes();
+  if (existing.length === 0) return;
+  const filtered = existing.filter(
+    (p) => !matchesPendingDelete(p, id, title || ""),
+  );
+  if (filtered.length !== existing.length) {
+    savePendingCloudDeletes(filtered);
+  }
+}
+
+/**
+ * Record a local deletion tombstone and delete matching cloud `user_library` record(s)
+ * so deleted/uninstalled games are not pulled back on the next cloud sync.
+ */
+export function deleteGameFromCloud(game: { id: string; title?: string }): void {
+  const title = game.title || "";
+  const existing = getPendingCloudDeletes();
+  if (!existing.some((p) => matchesPendingDelete(p, game.id, title))) {
+    existing.push({ id: game.id, title, deletedAt: Date.now() });
+    savePendingCloudDeletes(existing);
+  }
+
+  const userId = ab.authStore.isValid ? ab.authStore.model?.id : null;
+  if (!userId) return;
+
+  (async () => {
+    try {
+      const cloudRecords = await ab.collection("user_library").getFullList({
+        filter: ab.filter("user = {:uid}", { uid: userId }),
+        requestKey: null,
+      });
+      const normTitle = normalizeTitle(title);
+      const matching = cloudRecords.filter((rec: any) => {
+        const cid = String(rec.client_game_id || "");
+        const recTitle = normalizeTitle(String(rec.title || ""));
+        return (
+          (cid && cid === game.id) ||
+          (normTitle && recTitle && recTitle === normTitle)
+        );
+      });
+
+      if (matching.length === 0) {
+        clearPendingCloudDelete(game.id, title);
+        return;
+      }
+
+      let allDeleted = true;
+      for (const rec of matching) {
+        try {
+          await ab.collection("user_library").delete(rec.id);
+        } catch {
+          allDeleted = false;
+        }
+      }
+      if (allDeleted) {
+        clearPendingCloudDelete(game.id, title);
+      }
+    } catch {
+      // Keep pending tombstone so next syncCloudLibrary cleans it up
+    }
+  })();
+}
+
 /**
  * Bidirectional sync between local FitRepacks Library games and AlsaBase `user_library`.
  * - Pulls games added on the website into the local desktop library.
@@ -34,6 +139,9 @@ export async function syncCloudLibrary(
     sort: "-updated",
     requestKey: null,
   });
+
+  const pendingDeletes = getPendingCloudDeletes();
+  const resolvedDeleteIndices = new Set<number>();
 
   const localByClientId = new Map<string, Game>();
   const localByTitle = new Map<string, Game>();
@@ -56,7 +164,22 @@ export async function syncCloudLibrary(
   // 1. Pull cloud-only games (e.g. added via FitRepacks-Web) into local library
   for (const rec of cloudRecords) {
     const cid = String(rec.client_game_id || "");
-    const tKey = normalizeTitle(String(rec.title || ""));
+    const recTitle = String(rec.title || "");
+    const tKey = normalizeTitle(recTitle);
+
+    const pendingIdx = pendingDeletes.findIndex((p) =>
+      matchesPendingDelete(p, cid, recTitle),
+    );
+    if (pendingIdx !== -1) {
+      try {
+        await ab.collection("user_library").delete(rec.id);
+        resolvedDeleteIndices.add(pendingIdx);
+      } catch {
+        // Keep tombstone until deletion succeeds
+      }
+      continue;
+    }
+
     const match = (cid && localByClientId.get(cid)) || localByTitle.get(tKey);
 
     if (!match) {
@@ -105,6 +228,21 @@ export async function syncCloudLibrary(
         updatedLocal = updateGameInStorage(merged);
       }
     }
+  }
+
+  if (pendingDeletes.length > 0) {
+    const remainingDeletes = pendingDeletes.filter(
+      (p, idx) =>
+        !resolvedDeleteIndices.has(idx) &&
+        cloudRecords.some((rec: any) =>
+          matchesPendingDelete(
+            p,
+            String(rec.client_game_id || ""),
+            String(rec.title || ""),
+          ),
+        ),
+    );
+    savePendingCloudDeletes(remainingDeletes);
   }
 
   // 2. Push local-only games to cloud

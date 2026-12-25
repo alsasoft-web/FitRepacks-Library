@@ -55,6 +55,21 @@ function isTauriEnv(): boolean {
   );
 }
 
+async function fetchWithTimeout(
+  fetchFn: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>,
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 15000,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetchFn(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function fetchWandHtml(path: string): Promise<string> {
   const trimmed = path.trim().replace(/^\/+/, "");
   const safePath =
@@ -74,7 +89,7 @@ export async function fetchWandHtml(path: string): Promise<string> {
     } catch (_) {
       try {
         const { fetch: tauriFetch } = await import("@tauri-apps/plugin-http");
-        const res = await tauriFetch(`https://wand.com/${safePath}`, {
+        const res = await fetchWithTimeout(tauriFetch, `https://wand.com/${safePath}`, {
           headers: {
             Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
@@ -90,7 +105,7 @@ export async function fetchWandHtml(path: string): Promise<string> {
   }
 
   try {
-    const res = await fetch(`https://wand.com/${safePath}`, {
+    const res = await fetchWithTimeout(fetch, `https://wand.com/${safePath}`, {
       headers: {
         Accept: "text/html,*/*",
         Referer: "https://wand.com/maps",

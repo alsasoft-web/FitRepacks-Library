@@ -988,6 +988,41 @@ export default function Home() {
   const activeGameRef = useRef<Game | null>(null);
   const sessionStartTimeRef = useRef<number | null>(null);
   const isStoppingSessionRef = useRef<boolean>(false);
+  const manuallyStoppedIdsRef = useRef<Set<string> | null>(null);
+
+  const getManuallyStoppedIds = useCallback((): Set<string> => {
+    if (!manuallyStoppedIdsRef.current) {
+      const set = new Set<string>();
+      if (typeof window !== "undefined") {
+        try {
+          const raw = sessionStorage.getItem("fitrepacks_manually_stopped_games");
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+              for (const id of parsed) {
+                if (typeof id === "string") {
+                  set.add(id);
+                }
+              }
+            }
+          }
+        } catch {}
+      }
+      manuallyStoppedIdsRef.current = set;
+    }
+    return manuallyStoppedIdsRef.current;
+  }, []);
+
+  const persistManuallyStoppedIds = useCallback((set: Set<string>) => {
+    if (typeof window !== "undefined") {
+      try {
+        sessionStorage.setItem(
+          "fitrepacks_manually_stopped_games",
+          JSON.stringify(Array.from(set)),
+        );
+      } catch {}
+    }
+  }, []);
   const [isDevMode, setIsDevMode] = useState<boolean>(false);
 
   // Global Map Overlay Keyboard and Controller Shortcut Listener
@@ -1035,8 +1070,12 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
+    let isDetectingRunning = false;
+    let lastDetectRunAt = 0;
+
     const detectRunningGame = (gameList: Game[]) => {
       if (
+        isDetectingRunning ||
         activeGameRef.current ||
         typeof window === "undefined" ||
         !("__TAURI_INTERNALS__" in window) ||
@@ -1044,22 +1083,40 @@ export default function Home() {
       ) {
         return;
       }
+      const now = Date.now();
+      if (now - lastDetectRunAt < 2500) {
+        return;
+      }
+      const stoppedIds = getManuallyStoppedIds();
       const candidates = gameList
-        .filter((g) => Boolean(g.exePath && g.exePath.trim()))
+        .filter(
+          (g) =>
+            Boolean(g.exePath && g.exePath.trim()) && !stoppedIds.has(g.id),
+        )
         .map((g) => ({ id: g.id, exePath: g.exePath as string }));
       if (candidates.length === 0) {
         return;
       }
+      isDetectingRunning = true;
+      lastDetectRunAt = now;
       invoke<string | null>("detect_running_library_games", { games: candidates })
         .then((runningId) => {
-          if (runningId && !activeGameRef.current) {
+          if (
+            runningId &&
+            !activeGameRef.current &&
+            !getManuallyStoppedIds().has(runningId)
+          ) {
             const matched = gameList.find((g) => g.id === runningId);
             if (matched) {
+              activeGameRef.current = matched;
               setActiveGame(matched);
             }
           }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          isDetectingRunning = false;
+        });
     };
 
     const initialStored = getStoredGames();
@@ -1188,29 +1245,64 @@ export default function Home() {
     };
   }, []);
 
-  const stopActiveSession = useCallback(() => {
-    const game = activeGameRef.current;
-    if (!game || isStoppingSessionRef.current) {
-      return;
-    }
-    isStoppingSessionRef.current = true;
+  const stopActiveSession = useCallback(
+    (options?: { manual?: boolean; targetGame?: Game | null }) => {
+      const game = activeGameRef.current || options?.targetGame || null;
+      if (!game || isStoppingSessionRef.current) {
+        if (!game) {
+          setActiveGame(null);
+          sessionStartTimeRef.current = null;
+          isStoppingSessionRef.current = false;
+        }
+        return;
+      }
+      isStoppingSessionRef.current = true;
+      const isManual = Boolean(options?.manual);
 
-    let elapsedSecs = 0;
-    if (sessionStartTimeRef.current) {
-      elapsedSecs = Math.floor(
-        (Date.now() - sessionStartTimeRef.current) / 1000,
-      );
-    }
+      if (isManual) {
+        const stopped = getManuallyStoppedIds();
+        stopped.add(game.id);
+        persistManuallyStoppedIds(stopped);
+      }
 
-    if (elapsedSecs >= 5) {
-      const elapsedMinutes = elapsedSecs / 60;
-      const updated = updateGamePlaytime(game.id, elapsedMinutes);
-      setGames(updated);
-    }
-    setActiveGame(null);
-    activeGameRef.current = null;
-    sessionStartTimeRef.current = null;
-  }, []);
+      let elapsedSecs = 0;
+      if (sessionStartTimeRef.current) {
+        elapsedSecs = Math.floor(
+          (Date.now() - sessionStartTimeRef.current) / 1000,
+        );
+      }
+
+      activeGameRef.current = null;
+      sessionStartTimeRef.current = null;
+      setActiveGame(null);
+
+      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+        if (isManual) {
+          invoke("stop_running_game", {
+            gameId: game.id,
+            exePath: game.exePath || null,
+          }).catch(() => {
+            invoke("clear_running_game", { gameId: game.id }).catch(() => {});
+          });
+        } else {
+          invoke("clear_running_game", { gameId: game.id }).catch(() => {});
+        }
+      }
+
+      if (elapsedSecs >= 5) {
+        const elapsedMinutes = elapsedSecs / 60;
+        const updated = updateGamePlaytime(game.id, elapsedMinutes);
+        setGames(updated);
+      }
+
+      isStoppingSessionRef.current = false;
+    },
+    [getManuallyStoppedIds, persistManuallyStoppedIds],
+  );
+
+  const handleManualStopGame = useCallback(() => {
+    stopActiveSession({ manual: true, targetGame: activeGame });
+  }, [stopActiveSession, activeGame]);
 
   // Active Game Execution Timer effect (checks process without ticking Home state)
   useEffect(() => {
@@ -1310,16 +1402,22 @@ export default function Home() {
 
   const handleLaunchGame = useCallback(
     async (game: Game) => {
-      if (!game.isInstalled || !game.exePath || !game.exePath.trim()) {
-        return;
-      }
       if (activeGame) {
         if (activeGame.id === game.id) {
-          stopActiveSession();
+          stopActiveSession({ manual: true, targetGame: game });
         }
         return;
       }
+      if (!game.isInstalled || !game.exePath || !game.exePath.trim()) {
+        return;
+      }
 
+      const stopped = getManuallyStoppedIds();
+      if (stopped.delete(game.id)) {
+        persistManuallyStoppedIds(stopped);
+      }
+
+      activeGameRef.current = game;
       setActiveGame(game);
 
       // Update active map overlay target for the launched game (even if no MapGenie map exists)
@@ -1385,10 +1483,17 @@ export default function Home() {
       } catch (err: any) {
         console.error("Failed launching game:", err);
         alert(`Failed to launch game executable:\n${err?.message || err}`);
+        activeGameRef.current = null;
         setActiveGame(null);
       }
     },
-    [activeGame, stopActiveSession, games],
+    [
+      activeGame,
+      stopActiveSession,
+      getManuallyStoppedIds,
+      persistManuallyStoppedIds,
+      games,
+    ],
   );
 
   // Listen to system tray quick game launch and downloads navigation events
@@ -2911,7 +3016,7 @@ export default function Home() {
               {/* Active Session Alert Banner (shown in main viewport, not over sidebar) */}
               <ActiveSessionBanner
                 activeGame={activeGame}
-                onStop={stopActiveSession}
+                onStop={handleManualStopGame}
               />
               <Box style={{ flex: 1, minHeight: 0, position: "relative" }}>
               {viewMode === "full-grid" ? (

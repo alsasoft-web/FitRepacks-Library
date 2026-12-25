@@ -46,6 +46,8 @@ struct RunningGameTrack {
 }
 
 static RUNNING_GAMES: Mutex<Option<std::collections::HashMap<String, RunningGameTrack>>> = Mutex::new(None);
+static MANUALLY_STOPPED_GAMES: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+static CANDIDATE_EXES_CACHE: Mutex<Option<std::collections::HashMap<String, Vec<String>>>> = Mutex::new(None);
 static RECENT_GAMES: Mutex<Vec<RecentGameItem>> = Mutex::new(Vec::new());
 static TRAY_DOWNLOADS: Mutex<Vec<TrayDownloadItem>> = Mutex::new(Vec::new());
 
@@ -133,6 +135,137 @@ fn is_pid_alive(_pid: u32) -> bool {
 }
 
 #[cfg(target_os = "windows")]
+fn get_process_image_path(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::core::PWSTR;
+    unsafe {
+        if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut buf = vec![0u16; 1024];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_FORMAT(0),
+                PWSTR(buf.as_mut_ptr()),
+                &mut size,
+            );
+            let _ = CloseHandle(handle);
+            if ok.is_ok() && size > 0 {
+                return Some(String::from_utf16_lossy(&buf[..size as usize]).to_lowercase());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn get_game_root_for_matching(exe_path: &str) -> Option<String> {
+    let path = Path::new(exe_path.trim());
+    let parent = path.parent()?;
+    let mut root = parent.to_path_buf();
+    if let Some(grandparent) = parent.parent() {
+        let parent_name = parent.file_name().and_then(|f| f.to_str()).unwrap_or("").to_lowercase();
+        if (parent_name == "x64" || parent_name == "x64_plus" || parent_name == "x64_legacy" || parent_name == "bin" || parent_name == "win64" || parent_name == "shipping")
+            && grandparent.parent().is_some()
+        {
+            root = grandparent.to_path_buf();
+            let gp_name = grandparent.file_name().and_then(|f| f.to_str()).unwrap_or("").to_lowercase();
+            if gp_name == "binaries" || gp_name == "bin" {
+                if let Some(ggrandparent) = grandparent.parent() {
+                    if ggrandparent.parent().is_some() {
+                        root = ggrandparent.to_path_buf();
+                    }
+                }
+            }
+        }
+    }
+    // Avoid treating a drive root or generic top-level "games" folder as a single game's root
+    if root.parent().is_none() {
+        return None;
+    }
+    let root_name = root.file_name().and_then(|f| f.to_str()).unwrap_or("").to_lowercase();
+    if root_name == "games" || root_name == "desktop" || root_name == "downloads" || root_name == "program files" || root_name == "program files (x86)" {
+        return None;
+    }
+    Some(root.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase())
+}
+
+#[cfg(target_os = "windows")]
+fn is_pid_matching_game(pid: u32, game_exe_path: &str, is_primary: bool) -> bool {
+    let norm_exe = game_exe_path.trim().replace('/', "\\").to_lowercase();
+    if let Some(proc_path) = get_process_image_path(pid) {
+        let norm_proc = proc_path.replace('/', "\\").to_lowercase();
+        if !norm_exe.is_empty() && norm_proc == norm_exe {
+            return true;
+        }
+        if let Some(root) = get_game_root_for_matching(game_exe_path) {
+            let prefix = format!("{}\\", root);
+            return norm_proc.starts_with(&prefix);
+        }
+        // If we couldn't determine a safe game root, require exact exe path match
+        return false;
+    }
+    // If QueryFullProcessImageNameW failed (e.g., protected process), only allow primary exe name
+    is_primary
+}
+
+#[cfg(target_os = "windows")]
+fn is_process_running_for_game(game_exe_path: &str, candidate_name: &str, is_primary: bool) -> bool {
+    let clean_name = Path::new(candidate_name)
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or(candidate_name)
+        .to_lowercase();
+
+    if clean_name.is_empty() {
+        return false;
+    }
+
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+
+    unsafe {
+        let snapshot = match CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            Ok(h) if h != INVALID_HANDLE_VALUE => h,
+            _ => return false,
+        };
+
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                let null_pos = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                let proc_name = String::from_utf16_lossy(&entry.szExeFile[..null_pos]).to_lowercase();
+
+                if proc_name == clean_name && is_pid_matching_game(entry.th32ProcessID, game_exe_path, is_primary) {
+                    let _ = CloseHandle(snapshot);
+                    return true;
+                }
+
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+
+        let _ = CloseHandle(snapshot);
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
 fn is_process_running_by_name(exe_name: &str) -> bool {
     let clean_name = Path::new(exe_name)
         .file_name()
@@ -204,11 +337,14 @@ fn scan_folder_for_game_exes(
     ignored: &[&str],
     candidates: &mut Vec<String>,
 ) {
-    if current_depth > max_depth {
+    if current_depth > max_depth || candidates.len() >= 64 {
         return;
     }
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
+            if candidates.len() >= 64 {
+                break;
+            }
             let path = entry.path();
             if path.is_file() {
                 if let Some(ext) = path.extension() {
@@ -223,7 +359,20 @@ fn scan_folder_for_game_exes(
                 }
             } else if path.is_dir() && current_depth < max_depth {
                 let dir_name = path.file_name().and_then(|f| f.to_str()).unwrap_or("").to_lowercase();
-                if dir_name != "backup" && dir_name != "redist" && dir_name != "_redist" && dir_name != "__installer" {
+                if dir_name != "backup"
+                    && dir_name != "redist"
+                    && dir_name != "_redist"
+                    && dir_name != "__installer"
+                    && dir_name != "_commonredist"
+                    && dir_name != "commonredist"
+                    && dir_name != "directx"
+                    && dir_name != "vcredist"
+                    && dir_name != "support"
+                    && dir_name != "prerequisites"
+                    && dir_name != "dotnet"
+                    && dir_name != "installer"
+                    && dir_name != "installers"
+                {
                     scan_folder_for_game_exes(&path, current_depth + 1, max_depth, ignored, candidates);
                 }
             }
@@ -232,6 +381,17 @@ fn scan_folder_for_game_exes(
 }
 
 fn find_candidate_game_exes(exe_path: &str) -> Vec<String> {
+    let cache_key = exe_path.trim().to_lowercase();
+    if !cache_key.is_empty() {
+        if let Ok(lock) = CANDIDATE_EXES_CACHE.lock() {
+            if let Some(ref map) = *lock {
+                if let Some(cached) = map.get(&cache_key) {
+                    return cached.clone();
+                }
+            }
+        }
+    }
+
     let mut candidates = Vec::new();
     let path = Path::new(exe_path);
     let primary_name = path
@@ -250,8 +410,11 @@ fn find_candidate_game_exes(exe_path: &str) -> Vec<String> {
             let parent_name = parent.file_name().and_then(|f| f.to_str()).unwrap_or("").to_lowercase();
             if parent_name == "x64" || parent_name == "x64_plus" || parent_name == "x64_legacy" || parent_name == "bin" || parent_name == "win64" || parent_name == "shipping" {
                 search_dirs.push(grandparent.to_path_buf());
-                if let Some(ggrandparent) = grandparent.parent() {
-                    search_dirs.push(ggrandparent.to_path_buf());
+                let gp_name = grandparent.file_name().and_then(|f| f.to_str()).unwrap_or("").to_lowercase();
+                if gp_name == "binaries" || gp_name == "bin" {
+                    if let Some(ggrandparent) = grandparent.parent() {
+                        search_dirs.push(ggrandparent.to_path_buf());
+                    }
                 }
             }
         }
@@ -281,7 +444,15 @@ fn find_candidate_game_exes(exe_path: &str) -> Vec<String> {
         "unins000.exe", "uninstall.exe", "uninstaller.exe", "setup.exe",
         "dxsetup.exe", "dxwebsetup.exe", "vc_redist.x64.exe", "vc_redist.x86.exe",
         "vcredist_x64.exe", "vcredist_x86.exe", "crashreporter.exe", "crashmailer.exe",
-        "redengineerrorreporter.exe", "rapidcrc.exe", "quicksfv.exe", "7za.exe"
+        "redengineerrorreporter.exe", "rapidcrc.exe", "quicksfv.exe", "7za.exe",
+        "unitycrashhandler32.exe", "unitycrashhandler64.exe", "crashreportclient.exe",
+        "unrealcefsubprocess.exe", "ue4prereqsetup_x64.exe", "ueprereqsetup_x64.exe",
+        "ue4prereqsetup_x86.exe", "cefsharp.browsersubprocess.exe", "qtwebengineprocess.exe",
+        "steamerrorreporter.exe", "gameoverlayui.exe", "7z.exe", "ffmpeg.exe",
+        "node.exe", "python.exe", "pythonw.exe", "java.exe", "javaw.exe",
+        "dotnet.exe", "cmd.exe", "powershell.exe", "conhost.exe",
+        "easyanticheat_eos.exe", "easyanticheat_setup.exe", "installscript.exe",
+        "touchup.exe", "cleanup.exe", "activation.exe"
     ];
 
     for dir in search_dirs {
@@ -289,6 +460,17 @@ fn find_candidate_game_exes(exe_path: &str) -> Vec<String> {
     }
 
     candidates.dedup();
+
+    if !cache_key.is_empty() {
+        if let Ok(mut lock) = CANDIDATE_EXES_CACHE.lock() {
+            let map = lock.get_or_insert_with(std::collections::HashMap::new);
+            if map.len() > 2000 {
+                map.clear();
+            }
+            map.insert(cache_key, candidates.clone());
+        }
+    }
+
     candidates
 }
 
@@ -323,11 +505,173 @@ fn update_active_game_exe(gid: &str, active_exe: &str) {
 }
 
 #[command]
-fn is_game_running(game_id: String, exe_path: Option<String>) -> bool {
-    // 1. Check RUNNING_GAMES registry for this game_id
-    if let Ok(lock) = RUNNING_GAMES.lock() {
-        if let Some(ref map) = *lock {
-            if let Some(info) = map.get(&game_id) {
+fn clear_running_game(game_id: String) {
+    set_game_running_track(&game_id, "", Vec::new(), Vec::new(), false);
+}
+
+#[command]
+async fn stop_running_game(game_id: String, exe_path: Option<String>) -> usize {
+    tokio::task::spawn_blocking(move || {
+        if let Ok(mut stopped_lock) = MANUALLY_STOPPED_GAMES.lock() {
+            stopped_lock
+                .get_or_insert_with(std::collections::HashSet::new)
+                .insert(game_id.clone());
+        }
+
+        let prev_track = if let Ok(mut lock) = RUNNING_GAMES.lock() {
+            lock.as_mut().and_then(|map| map.remove(&game_id))
+        } else {
+            None
+        };
+
+        if let Ok(mut hint_lock) = LAST_OVERLAY_HINT_GAME.lock() {
+            if hint_lock.as_deref() == Some(game_id.as_str()) {
+                *hint_lock = None;
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+            use windows::Win32::System::Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+                TH32CS_SNAPPROCESS,
+            };
+            use windows::Win32::System::Threading::{
+                OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+            };
+
+            let current_pid = std::process::id();
+            let own_pids = get_own_process_tree_pids(current_pid);
+            let mut pids_to_kill: std::collections::HashSet<u32> = std::collections::HashSet::new();
+
+            if let Some(ref info) = prev_track {
+                for &pid in &info.tracked_pids {
+                    if is_pid_alive(pid) {
+                        pids_to_kill.insert(pid);
+                        for child in get_own_process_tree_pids(pid) {
+                            pids_to_kill.insert(child);
+                        }
+                    }
+                }
+            }
+
+            let scope_path = exe_path
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    prev_track
+                        .as_ref()
+                        .map(|t| t.active_exe.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or("");
+
+            if !scope_path.is_empty() {
+                let norm_exe = scope_path.trim().replace('/', "\\").to_lowercase();
+                let game_root = get_game_root_for_matching(scope_path);
+
+                unsafe {
+                    if let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+                        if snapshot != INVALID_HANDLE_VALUE {
+                            let mut entry = PROCESSENTRY32W {
+                                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                                ..Default::default()
+                            };
+                            if Process32FirstW(snapshot, &mut entry).is_ok() {
+                                loop {
+                                    let pid = entry.th32ProcessID;
+                                    if pid > 4 && !own_pids.contains(&pid) {
+                                        if let Some(proc_path) = get_process_image_path(pid) {
+                                            let norm_proc = proc_path.replace('/', "\\").to_lowercase();
+                                            let matches_strict = (!norm_exe.is_empty() && norm_proc == norm_exe)
+                                                || game_root.as_ref().map_or(false, |r| {
+                                                    let prefix = format!("{}\\", r);
+                                                    norm_proc.starts_with(&prefix)
+                                                });
+                                            if matches_strict {
+                                                pids_to_kill.insert(pid);
+                                            }
+                                        }
+                                    }
+                                    if Process32NextW(snapshot, &mut entry).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            let _ = CloseHandle(snapshot);
+                        }
+                    }
+                }
+            }
+
+            let mut killed = 0usize;
+            for pid in pids_to_kill {
+                if pid <= 4 || own_pids.contains(&pid) {
+                    continue;
+                }
+                unsafe {
+                    if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                        if TerminateProcess(handle, 1).is_ok() {
+                            killed += 1;
+                        }
+                        let _ = CloseHandle(handle);
+                    }
+                }
+            }
+            return killed;
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (prev_track, exe_path);
+            0
+        }
+    })
+    .await
+    .unwrap_or(0)
+}
+
+#[command]
+async fn is_game_running(game_id: String, exe_path: Option<String>) -> bool {
+    tokio::task::spawn_blocking(move || {
+        let exe_ref = exe_path.as_deref().unwrap_or("");
+
+        // 1. Check RUNNING_GAMES registry for this game_id
+        let tracked_info = if let Ok(lock) = RUNNING_GAMES.lock() {
+            lock.as_ref().and_then(|map| map.get(&game_id).cloned())
+        } else {
+            None
+        };
+
+        if let Some(info) = tracked_info {
+            let scope_path = if !exe_ref.trim().is_empty() {
+                exe_ref
+            } else {
+                &info.active_exe
+            };
+
+            #[cfg(target_os = "windows")]
+            {
+                if !info.active_exe.is_empty()
+                    && is_process_running_for_game(scope_path, &info.active_exe, true)
+                {
+                    return true;
+                }
+                for candidate in &info.candidate_exes {
+                    if is_process_running_for_game(scope_path, candidate, false) {
+                        return true;
+                    }
+                }
+                for &pid in &info.tracked_pids {
+                    if is_pid_alive(pid) {
+                        return true;
+                    }
+                }
+            }
+
+            #[cfg(not(target_os = "windows"))]
+            {
                 if !info.active_exe.is_empty() && is_process_running_by_name(&info.active_exe) {
                     return true;
                 }
@@ -336,33 +680,47 @@ fn is_game_running(game_id: String, exe_path: Option<String>) -> bool {
                         return true;
                     }
                 }
+            }
+
+            // Stale entry in RUNNING_GAMES (all tracked processes/PIDs are dead) — clear it
+            set_game_running_track(&game_id, "", Vec::new(), Vec::new(), false);
+            return false;
+        }
+
+        // 2. Fallback check using exe_path
+        if let Some(ref path) = exe_path {
+            if !path.trim().is_empty() {
                 #[cfg(target_os = "windows")]
-                for &pid in &info.tracked_pids {
-                    if is_pid_alive(pid) {
+                {
+                    if is_process_running_for_game(path, path, true) {
                         return true;
                     }
+                    let candidates = find_candidate_game_exes(path);
+                    for candidate in &candidates {
+                        if is_process_running_for_game(path, candidate, false) {
+                            return true;
+                        }
+                    }
                 }
-                return true;
+                #[cfg(not(target_os = "windows"))]
+                {
+                    if is_process_running_by_name(path) {
+                        return true;
+                    }
+                    let candidates = find_candidate_game_exes(path);
+                    for candidate in &candidates {
+                        if is_process_running_by_name(candidate) {
+                            return true;
+                        }
+                    }
+                }
             }
         }
-    }
 
-    // 2. Fallback check using exe_path
-    if let Some(ref path) = exe_path {
-        if !path.trim().is_empty() {
-            if is_process_running_by_name(path) {
-                return true;
-            }
-            let candidates = find_candidate_game_exes(path);
-            for candidate in &candidates {
-                if is_process_running_by_name(candidate) {
-                    return true;
-                }
-            }
-        }
-    }
-
-    false
+        false
+    })
+    .await
+    .unwrap_or(false)
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -373,7 +731,7 @@ struct DetectGameInput {
 }
 
 #[command]
-fn detect_running_library_games(
+async fn detect_running_library_games(
     app_handle: tauri::AppHandle,
     games: Vec<DetectGameInput>,
 ) -> Option<String> {
@@ -381,14 +739,58 @@ fn detect_running_library_games(
         return None;
     }
 
-    // 1. If already tracked in RUNNING_GAMES (e.g. after frontend refresh), return it immediately
-    if let Ok(lock) = RUNNING_GAMES.lock() {
+    tokio::task::spawn_blocking(move || {
+        detect_running_library_games_sync(app_handle, games)
+    })
+    .await
+    .unwrap_or(None)
+}
+
+fn detect_running_library_games_sync(
+    app_handle: tauri::AppHandle,
+    games: Vec<DetectGameInput>,
+) -> Option<String> {
+
+    let manually_stopped: std::collections::HashSet<String> = if let Ok(lock) = MANUALLY_STOPPED_GAMES.lock() {
+        lock.clone().unwrap_or_default()
+    } else {
+        std::collections::HashSet::new()
+    };
+
+    // 1. If already tracked in RUNNING_GAMES (e.g. after frontend refresh), verify it's still alive before returning
+    let tracked_entries: Vec<(String, String, RunningGameTrack)> = if let Ok(lock) = RUNNING_GAMES.lock() {
         if let Some(ref map) = *lock {
-            for g in &games {
-                if map.contains_key(&g.id) {
-                    return Some(g.id.clone());
-                }
-            }
+            games
+                .iter()
+                .filter(|g| !manually_stopped.contains(&g.id))
+                .filter_map(|g| map.get(&g.id).map(|info| (g.id.clone(), g.exe_path.clone(), info.clone())))
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    for (gid, exe_path, info) in tracked_entries {
+        let scope_path = if !exe_path.trim().is_empty() {
+            exe_path.as_str()
+        } else {
+            info.active_exe.as_str()
+        };
+        #[cfg(target_os = "windows")]
+        let still_alive = (!info.active_exe.is_empty()
+            && is_process_running_for_game(scope_path, &info.active_exe, true))
+            || info.candidate_exes.iter().any(|c| is_process_running_for_game(scope_path, c, false))
+            || info.tracked_pids.iter().any(|&pid| is_pid_alive(pid));
+        #[cfg(not(target_os = "windows"))]
+        let still_alive = (!info.active_exe.is_empty() && is_process_running_by_name(&info.active_exe))
+            || info.candidate_exes.iter().any(|c| is_process_running_by_name(c));
+
+        if still_alive {
+            return Some(gid);
+        } else {
+            set_game_running_track(&gid, "", Vec::new(), Vec::new(), false);
         }
     }
 
@@ -439,6 +841,9 @@ fn detect_running_library_games(
         }
 
         for g in games {
+            if manually_stopped.contains(&g.id) {
+                continue;
+            }
             let trimmed = g.exe_path.trim();
             if trimmed.is_empty() {
                 continue;
@@ -454,7 +859,11 @@ fn detect_running_library_games(
             let mut matched_pids: Vec<u32> = Vec::new();
 
             if let Some(pids) = proc_map.get(&main_exe) {
-                matched_pids.extend(pids.iter().copied());
+                for &pid in pids {
+                    if is_pid_matching_game(pid, trimmed, true) {
+                        matched_pids.push(pid);
+                    }
+                }
             }
             for cand in &candidates {
                 let cand_name = Path::new(cand)
@@ -463,7 +872,11 @@ fn detect_running_library_games(
                     .unwrap_or(cand)
                     .to_lowercase();
                 if let Some(pids) = proc_map.get(&cand_name) {
-                    matched_pids.extend(pids.iter().copied());
+                    for &pid in pids {
+                        if is_pid_matching_game(pid, trimmed, cand_name == main_exe) {
+                            matched_pids.push(pid);
+                        }
+                    }
                 }
             }
             matched_pids.sort_unstable();
@@ -495,12 +908,12 @@ fn detect_running_library_games(
                                 break;
                             }
                         }
-                        if !alive && is_process_running_by_name(&exe_clone) {
+                        if !alive && is_process_running_for_game(&exe_clone, &exe_clone, true) {
                             alive = true;
                         }
                         if !alive {
                             for c in &cand_clone {
-                                if is_process_running_by_name(c) {
+                                if is_process_running_for_game(&exe_clone, c, false) {
                                     alive = true;
                                     break;
                                 }
@@ -709,6 +1122,11 @@ fn launch_game_exe(
     let gid = game_id.clone();
     let tracked_exe = exe_path.clone();
     if let Some(ref id) = gid {
+        if let Ok(mut stopped_lock) = MANUALLY_STOPPED_GAMES.lock() {
+            if let Some(ref mut set) = *stopped_lock {
+                set.remove(id);
+            }
+        }
         set_game_running_track(id, &tracked_exe, candidate_exes.clone(), initial_pids.clone(), true);
     }
 
@@ -2507,7 +2925,7 @@ fn build_tray_menu(
 }
 
 #[command]
-fn update_recent_games(
+async fn update_recent_games(
     app: tauri::AppHandle,
     games: Vec<RecentGameItem>,
 ) -> Result<(), String> {
@@ -2534,7 +2952,10 @@ fn update_recent_games(
 
     #[cfg(target_os = "windows")]
     {
-        let _ = update_windows_jumplist(&games);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = update_windows_jumplist(&games);
+        })
+        .await;
     }
 
     Ok(())
@@ -5619,6 +6040,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             launch_game_exe,
             is_game_running,
+            clear_running_game,
+            stop_running_game,
             detect_running_library_games,
             set_folder_cover_icon,
             fetch_torrent_metadata,

@@ -113,6 +113,11 @@ function MapOverlayContent() {
   const [loadedMapData, setLoadedMapData] = useState<MapData | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [hasResolvedInitialGame, setHasResolvedInitialGame] = useState(() =>
+    Boolean(initialGameSlug),
+  );
+  const loadedKeyRef = useRef<string>("");
 
   // Library games for game switcher
   const [libraryGames, setLibraryGames] = useState<Game[]>([]);
@@ -553,9 +558,33 @@ function MapOverlayContent() {
               );
               setGameTitle(info.game_title || rawSlug);
             }
+          } else if (info?.game_title) {
+            const matchedByTitle = findMatchingMap(info.game_title);
+            if (matchedByTitle) {
+              const gSlug =
+                matchedByTitle.game_slug ||
+                (matchedByTitle.slug.includes("--")
+                  ? matchedByTitle.slug.split("--")[0]
+                  : matchedByTitle.slug);
+              const savedMap = getLastOpenedMapSlug(gSlug);
+              setGameSlug(gSlug);
+              setActiveMapSlug(savedMap || matchedByTitle.map_slug || "default");
+              setGameTitle(matchedByTitle.game_title || info.game_title);
+            } else {
+              const derivedSlug = info.game_title
+                .toLowerCase()
+                .replace(/[^a-z0-9]+/g, "-")
+                .replace(/^-+|-+$/g, "");
+              if (derivedSlug) {
+                setGameSlug(derivedSlug);
+                setGameTitle(info.game_title);
+              }
+            }
           }
         } catch (err) {
           console.error("[MapOverlayPage] get_active_overlay_game error:", err);
+        } finally {
+          setHasResolvedInitialGame(true);
         }
       });
     } else if (typeof window !== "undefined") {
@@ -596,6 +625,9 @@ function MapOverlayContent() {
           }
         }
       } catch (_) {}
+      setHasResolvedInitialGame(true);
+    } else {
+      setHasResolvedInitialGame(true);
     }
   }, [initialGameSlug]);
 
@@ -719,6 +751,8 @@ function MapOverlayContent() {
         : newGameSlug;
       const savedLastMap = getLastOpenedMapSlug(clean) || "default";
 
+      loadedKeyRef.current = "";
+      setError(null);
       setGameSlug(clean);
       setGameTitle(newGameTitle);
       setActiveMapSlug(savedLastMap);
@@ -999,10 +1033,22 @@ function MapOverlayContent() {
   // Map Data Loading
   useEffect(() => {
     if (!gameSlug) {
+      if (hasResolvedInitialGame) {
+        setIsLoading(false);
+        setError("No game selected. Choose a game from the selector above.");
+      }
       return;
     }
 
     const fetchId = ++activeFetchIdRef.current;
+    let cancelled = false;
+    const safetyTimer = setTimeout(() => {
+      if (!cancelled && fetchId === activeFetchIdRef.current) {
+        activeFetchIdRef.current++;
+        setError("Map loading timed out. Please check your connection and try again.");
+        setIsLoading(false);
+      }
+    }, 35000);
 
     async function fetchOnlineMapData() {
       const cleanGameSlug = resolveCanonicalMapGenieSlug(gameSlug, gameTitle);
@@ -1010,13 +1056,16 @@ function MapOverlayContent() {
       let hadOfflineData = false;
       let offlineCached: any = null;
       let discoveredItems: MapItem[] = [];
+      let handoffToUpdatedSlug = false;
+      const expectedKey = `${cleanGameSlug.toLowerCase()}::${resolvedMapSlug.toLowerCase()}`;
 
       // If loadedMapData already has this exact game and map with locations, don't re-show loader
       if (
         loadedMapData &&
-        loadedMapData.game?.slug?.toLowerCase() === cleanGameSlug.toLowerCase() &&
-        (loadedMapData.map?.slug?.toLowerCase() === resolvedMapSlug.toLowerCase() ||
-          resolvedMapSlug === "default") &&
+        (loadedKeyRef.current === expectedKey ||
+          (loadedMapData.game?.slug?.toLowerCase() === cleanGameSlug.toLowerCase() &&
+            (loadedMapData.map?.slug?.toLowerCase() === resolvedMapSlug.toLowerCase() ||
+              resolvedMapSlug === "default"))) &&
         Array.isArray(loadedMapData.locations) &&
         loadedMapData.locations.length > 0
       ) {
@@ -1100,6 +1149,7 @@ function MapOverlayContent() {
             saveLastOpenedMapSlug(cleanGameSlug, wandRes.resolvedMapSlug);
           }
           if (wandRes.mapData) {
+            loadedKeyRef.current = `${cleanGameSlug.toLowerCase()}::${(wandRes.resolvedMapSlug || resolvedMapSlug).toLowerCase()}`;
             setLoadedMapData(wandRes.mapData);
             setIsLoading(false);
             return;
@@ -1164,7 +1214,9 @@ function MapOverlayContent() {
                 resolvedMapSlug = discoveredItems[0].slug;
               }
               if (resolvedMapSlug !== activeMapSlug) {
+                handoffToUpdatedSlug = true;
                 setActiveMapSlug(resolvedMapSlug);
+                return;
               }
             }
           }
@@ -1216,6 +1268,7 @@ function MapOverlayContent() {
               if (wandRes.resolvedMapSlug && wandRes.resolvedMapSlug !== activeMapSlug) {
                 setActiveMapSlug(wandRes.resolvedMapSlug);
               }
+              loadedKeyRef.current = `${cleanGameSlug.toLowerCase()}::${(wandRes.resolvedMapSlug || targetMapSlug).toLowerCase()}`;
               setLoadedMapData(wandRes.mapData);
               setIsLoading(false);
               return;
@@ -1277,6 +1330,7 @@ function MapOverlayContent() {
               if (wandRes.resolvedMapSlug && wandRes.resolvedMapSlug !== activeMapSlug) {
                 setActiveMapSlug(wandRes.resolvedMapSlug);
               }
+              loadedKeyRef.current = `${cleanGameSlug.toLowerCase()}::${(wandRes.resolvedMapSlug || targetMapSlug).toLowerCase()}`;
               setLoadedMapData(wandRes.mapData);
               setIsLoading(false);
               return;
@@ -1520,6 +1574,7 @@ function MapOverlayContent() {
         };
 
         if (fetchId === activeFetchIdRef.current) {
+          loadedKeyRef.current = `${cleanGameSlug.toLowerCase()}::${targetMapSlug.toLowerCase()}`;
           setLoadedMapData(finalMapData);
           setIsLoading(false);
           setError(null);
@@ -1532,14 +1587,19 @@ function MapOverlayContent() {
           setIsLoading(false);
         }
       } finally {
-        if (fetchId === activeFetchIdRef.current) {
+        clearTimeout(safetyTimer);
+        if (fetchId === activeFetchIdRef.current && !handoffToUpdatedSlug) {
           setIsLoading(false);
         }
       }
     }
 
     fetchOnlineMapData();
-  }, [gameSlug, activeMapSlug, gameTitle]);
+    return () => {
+      cancelled = true;
+      clearTimeout(safetyTimer);
+    };
+  }, [gameSlug, activeMapSlug, gameTitle, hasResolvedInitialGame, retryNonce]);
 
   const activeStorageKey = gameSlug
     ? `map_found_${gameSlug}_${activeMapSlug || "default"}`
@@ -2516,8 +2576,10 @@ function MapOverlayContent() {
                   color="blue"
                   leftSection={<RotateCcw size={12} />}
                   onClick={() => {
+                    loadedKeyRef.current = "";
                     setError(null);
                     setIsLoading(true);
+                    setRetryNonce((n) => n + 1);
                   }}
                 >
                   Retry

@@ -5,6 +5,10 @@ import { RepackPost } from "./repackTypes";
 import { extractGameVersion, cleanGameTitle } from "./gameLinker";
 import { ab } from "./alsabase";
 import {
+  clearPendingCloudDelete,
+  deleteGameFromCloud,
+} from "./cloudLibrarySync";
+import {
   detectGameExeLastModified,
   isGameUpToDateByDate,
   parseDateSafe,
@@ -887,9 +891,21 @@ export async function syncTauriLibraryData(): Promise<Game[]> {
       // Sync read posts from SQLite read_posts table
       await syncReadPostsFromSQLite();
 
+      // Verify installed game executables still exist on disk (e.g. if deleted outside the app)
+      const { verifiedGames, removedIds, anyUninstalledModified } =
+        await verifyInstalledGamesExist(games);
+
+      if (fileDialogActive || lastLocalGamesMutationAt > syncStartedAt) {
+        return getStoredGames();
+      }
+
+      for (const id of removedIds) {
+        deleteSingleGameFromSQLite(id);
+      }
+
       // Proactively detect installedLastModified and clear false updates for installed games
-      let anyModified = false;
-      for (const g of games) {
+      let anyModified = anyUninstalledModified;
+      for (const g of verifiedGames) {
         if (g.exePath) {
           if (!g.installedLastModified) {
             try {
@@ -942,14 +958,100 @@ export async function syncTauriLibraryData(): Promise<Game[]> {
         }
       }
       if (anyModified) {
-        saveGamesToSQLite(games);
+        saveGamesToSQLite(verifiedGames);
+      } else if (removedIds.length > 0) {
+        persistCachedGames(verifiedGames);
       }
+      if ((anyModified || removedIds.length > 0) && typeof window !== "undefined") {
+        window.dispatchEvent(new Event("fitrepacks-games-updated"));
+      }
+      return verifiedGames;
     } catch (err) {
       console.error("Error syncing settings from SQLite via plugin-sql:", err);
     }
   }
 
   return games;
+}
+
+async function isGameExeMissingOnDisk(exePath: string): Promise<boolean> {
+  const trimmed = exePath.trim();
+  if (!trimmed) {return false;}
+  try {
+    const { exists } = await import("@tauri-apps/plugin-fs");
+    // If on a Windows drive letter (e.g. "D:\..."), verify the drive is mounted first
+    // so disconnecting an external drive does not remove its games.
+    const driveMatch = trimmed.match(/^([A-Za-z]:)[\\/]/);
+    if (driveMatch) {
+      const driveMounted = await exists(`${driveMatch[1]}\\`);
+      if (!driveMounted) {
+        return false;
+      }
+    }
+    return !(await exists(trimmed));
+  } catch {
+    return false;
+  }
+}
+
+async function verifyInstalledGamesExist(games: Game[]): Promise<{
+  verifiedGames: Game[];
+  removedIds: string[];
+  anyUninstalledModified: boolean;
+}> {
+  const missingChecks = await Promise.all(
+    games.map((g) =>
+      g.exePath && g.exePath.trim() !== ""
+        ? isGameExeMissingOnDisk(g.exePath)
+        : Promise.resolve(false),
+    ),
+  );
+
+  const verifiedGames: Game[] = [];
+  const removedIds: string[] = [];
+  let anyUninstalledModified = false;
+
+  for (let i = 0; i < games.length; i++) {
+    const g = games[i];
+    if (!missingChecks[i]) {
+      verifiedGames.push(g);
+      continue;
+    }
+
+    const keepable =
+      Boolean(g.isFavorite) ||
+      Boolean(g.isCompleted) ||
+      Boolean(g.isWishlisted);
+
+    if (!keepable) {
+      removedIds.push(g.id);
+      continue;
+    }
+
+    const cleanedTags = (g.tags || []).filter(
+      (t) =>
+        t !== "Installed" &&
+        t !== "Downloaded" &&
+        t !== "Playing",
+    );
+
+    verifiedGames.push({
+      ...g,
+      isInstalled: false,
+      exePath: "",
+      workingDir: undefined,
+      installDirectory: undefined,
+      uninstallerPath: undefined,
+      installedVersion: undefined,
+      installedLastModified: undefined,
+      hasUpdate: false,
+      updateInfo: undefined,
+      tags: cleanedTags,
+    });
+    anyUninstalledModified = true;
+  }
+
+  return { verifiedGames, removedIds, anyUninstalledModified };
 }
 
 let cachedExcludedGenres: string[] = [];
@@ -1647,6 +1749,7 @@ export function addGameToStorage(game: Game): Game[] {
     updated = [...games, finalGame];
   }
 
+  clearPendingCloudDelete(finalGame.id, finalGame.title);
   saveGamesToSQLite(updated);
   if (typeof window !== "undefined") {
     window.dispatchEvent(new Event("fitrepacks-games-updated"));
@@ -1685,6 +1788,9 @@ export function addGamesBatchToStorage(newGames: Game[]): Game[] {
     }
   }
 
+  for (const g of newGames) {
+    clearPendingCloudDelete(g.id, g.title);
+  }
   saveGamesToSQLite(updated);
   if (typeof window !== "undefined") {
     window.dispatchEvent(new Event("fitrepacks-games-updated"));
@@ -1737,9 +1843,11 @@ export function updateGameInStorage(game: Game): Game[] {
 
 export function deleteGameFromStorage(id: string): Game[] {
   const games = getStoredGames();
+  const target = games.find((g) => g.id === id);
   const updated = games.filter((g) => g.id !== id);
   persistCachedGames(updated);
   deleteSingleGameFromSQLite(id);
+  deleteGameFromCloud({ id, title: target?.title });
   if (typeof window !== "undefined") {
     window.dispatchEvent(new Event("fitrepacks-games-updated"));
   }
