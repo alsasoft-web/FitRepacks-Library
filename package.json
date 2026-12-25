@@ -1,6 +1,6 @@
 {
   "name": "fitrepacks-library",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "private": true,
   "scripts": {
     "generate-env": "gen-env-types .env -o env.d.ts -e .",
